@@ -1,6 +1,6 @@
 export const platforms = {
     dm: { name: "大麦", subtitle: "演唱会 · 音乐节 · 现场演出", mark: "麦", color: "#087f6d", home: "https://m.damai.cn", orders: "https://orders.damai.cn/orderList", canPurchase: true, domains: ["damai.cn"] },
-    bilibili: { name: "Bilibili", subtitle: "会员购 · 漫展 · 演出活动", mark: "哔", color: "#db638b", home: "https://show.bilibili.com", orders: "https://mall.bilibili.com/orderlist.html", canPurchase: true, domains: ["bilibili.com"] },
+    bilibili: { name: "Bilibili", subtitle: "会员购 · 漫展 · 演出活动", mark: "哔", color: "#db638b", home: "https://show.bilibili.com", orders: "https://show.bilibili.com/orderlist", canPurchase: true, domains: ["bilibili.com"] },
     maoyan: { name: "猫眼", subtitle: "演出 · 余票监控", mark: "猫", color: "#dc494d", home: "https://show.maoyan.com/qqw", canPurchase: false, domains: ["maoyan.com"] },
     fenwandao: { name: "纷玩岛", subtitle: "现场演出 · 余票监控", mark: "纷", color: "#8457cf", home: "https://m.livelab.com.cn", canPurchase: false, domains: ["livelab.com.cn"] },
     piaoxingqiu: { name: "票星球", subtitle: "演出赛事 · 余票监控", mark: "星", color: "#3275ce", home: "https://m.piaoxingqiu.com", canPurchase: false, domains: ["piaoxingqiu.com"] },

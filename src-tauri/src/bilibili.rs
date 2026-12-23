@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 const SHOW: &str = "https://show.bilibili.com";
 const MALL: &str = "https://mall.bilibili.com";
-const ORDERS: &str = "https://mall.bilibili.com/orderlist.html";
+const ORDERS: &str = "https://show.bilibili.com/orderlist";
 
 pub fn code(response: &Value) -> i64 {
     let code = first(response, &["errno", "code"]);
@@ -475,7 +475,44 @@ fn order_detail_url(id: &str) -> String {
 enum OrderAction {
     Terminal(i64, String),
     Unpaid(String),
-    Unknown,
+    Unknown(String),
+}
+
+fn trim_detail(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= 120 {
+        trimmed.to_string()
+    } else {
+        format!("{}…", trimmed.chars().take(120).collect::<String>())
+    }
+}
+
+fn unknown_response_detail(response: &Value) -> String {
+    let mut parts = Vec::new();
+    let errno = response.get("errno").and_then(integer);
+    let code_val = response.get("code").and_then(integer);
+    match (errno, code_val) {
+        (Some(e), Some(c)) if e == c => parts.push(format!("code={e}")),
+        (Some(e), Some(c)) => {
+            parts.push(format!("errno={e}"));
+            parts.push(format!("code={c}"));
+        }
+        (Some(e), None) => parts.push(format!("errno={e}")),
+        (None, Some(c)) => parts.push(format!("code={c}")),
+        (None, None) => {}
+    }
+    if let Some(success) = response.get("success").and_then(|v| v.as_bool()) {
+        parts.push(format!("success={success}"));
+    }
+    let msg = trim_detail(&string(&response["msg"]));
+    let message = trim_detail(&string(&response["message"]));
+    if !msg.is_empty() {
+        parts.push(format!("msg={msg}"));
+    }
+    if !message.is_empty() && message != msg {
+        parts.push(format!("message={message}"));
+    }
+    parts.join(", ")
 }
 
 impl OrderAction {
@@ -489,7 +526,14 @@ impl OrderAction {
                 "已有未支付订单，请前往订单详情核对并处理，再手动确认已核对",
                 order_detail_url(&id),
             ),
-            Self::Unknown => Outcome::action(CHECK_ORDER, ORDERS.into()),
+            Self::Unknown(detail) => {
+                let text = if detail.is_empty() {
+                    CHECK_ORDER.into()
+                } else {
+                    format!("{CHECK_ORDER}（接口返回：{detail}）")
+                };
+                Outcome::action(text, ORDERS.into())
+            }
         })
     }
 }
@@ -502,23 +546,24 @@ enum Submission {
 }
 
 fn submission_result(result: Result<Value, String>) -> Submission {
-    let Ok(response) = result else {
-        return Submission::Stop(OrderAction::Unknown);
+    let response = match result {
+        Ok(response) => response,
+        Err(error) => return Submission::Stop(OrderAction::Unknown(trim_detail(&error))),
     };
     if message_contains(&response, &["defaultBBR"]) {
-        return Submission::Stop(OrderAction::Unknown);
+        return Submission::Stop(OrderAction::Unknown(unknown_response_detail(&response)));
     }
     if let Some(id) = created_order(&response) {
         return Submission::Created(id);
     }
     if response.get("success").is_some_and(|value| value != &false) {
-        return Submission::Stop(OrderAction::Unknown);
+        return Submission::Stop(OrderAction::Unknown(unknown_response_detail(&response)));
     }
     let code = order_code(&response);
     if !first(&response["data"], &["orderId", "order_id"]).is_null() {
         return match (code, order_id(&response)) {
             (Some(100048), Some(id)) => Submission::Stop(OrderAction::Unpaid(id)),
-            _ => Submission::Stop(OrderAction::Unknown),
+            _ => Submission::Stop(OrderAction::Unknown(unknown_response_detail(&response))),
         };
     }
     match code {
@@ -526,7 +571,7 @@ fn submission_result(result: Result<Value, String>) -> Submission {
         Some(code) if is_terminal(code) => {
             Submission::Stop(OrderAction::Terminal(code, message(&response)))
         }
-        _ => Submission::Stop(OrderAction::Unknown),
+        _ => Submission::Stop(OrderAction::Unknown(unknown_response_detail(&response))),
     }
 }
 
@@ -767,7 +812,7 @@ mod tests {
     fn submission_only_releases_the_gate_for_recognized_results() {
         assert_eq!(
             submission_result(Err("mock timeout".into())),
-            Submission::Stop(OrderAction::Unknown)
+            Submission::Stop(OrderAction::Unknown("mock timeout".into()))
         );
         for response in [
             json!({"code":42}),
@@ -777,10 +822,10 @@ mod tests {
             json!({"code":100009,"msg":"请验证账号"}),
             json!({"code":100009,"data":{"order_id":1}}),
         ] {
-            assert_eq!(
+            assert!(matches!(
                 submission_result(Ok(response)),
-                Submission::Stop(OrderAction::Unknown)
-            );
+                Submission::Stop(OrderAction::Unknown(_))
+            ));
         }
         assert_eq!(
             submission_result(Ok(json!({"code":100009}))),
@@ -848,7 +893,7 @@ mod tests {
             if url == unpaid_url {
                 assert!(outcome.message.contains("已有未支付订单"));
             } else {
-                assert_eq!(outcome.message, CHECK_ORDER);
+                assert!(outcome.message.starts_with(CHECK_ORDER), "{}", outcome.message);
             }
             drop(guard);
             assert_eq!(
@@ -898,9 +943,11 @@ mod tests {
                     let mut response = messages.clone();
                     response[code_field] = json!(code);
                     assert!(requires_review(&response), "{response}");
-                    assert_eq!(
-                        submission_result(Ok(response.clone())),
-                        Submission::Stop(OrderAction::Unknown),
+                    assert!(
+                        matches!(
+                            submission_result(Ok(response.clone())),
+                            Submission::Stop(OrderAction::Unknown(_))
+                        ),
                         "{response}"
                     );
                 }
@@ -914,7 +961,9 @@ mod tests {
         assert_eq!(created_order(&response), None);
         assert_eq!(
             submission_result(Ok(response)),
-            Submission::Stop(OrderAction::Unknown)
+            Submission::Stop(OrderAction::Unknown(
+                "code=0, success=true, msg=ok, message=defaultBBR".into()
+            ))
         );
     }
 

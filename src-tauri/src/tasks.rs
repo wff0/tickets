@@ -572,7 +572,7 @@ pub fn order_list_url(platform: &str) -> &'static str {
     if platform == "dm" {
         "https://orders.damai.cn/orderList"
     } else {
-        "https://mall.bilibili.com/orderlist.html"
+        "https://show.bilibili.com/orderlist"
     }
 }
 
