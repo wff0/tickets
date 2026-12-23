@@ -95,8 +95,23 @@ test("purchase validation rejects mismatched, duplicate and excess buyers", () =
 test("purchase validation rejects unavailable Bilibili screens and tickets", () => {
     const [screen] = biliScreens([{ canClick: false, saleFlagNumber: 3, ticketList: [{ canClick: true }] }]);
     assert.match(validateSelection({ ...selection(), screen, ticket: screen.tickets[0] }), /场次不可购买.*停售/);
+    assert.match(validateSelection({ ...selection(), screen, ticket: screen.tickets[0], scheduled: true, startAt: "2026-12-23T18:00:00" }), /场次不可购买.*停售/);
     const [availableScreen] = biliScreens([{ canClick: true, ticketList: [{ canClick: false, saleFlagNumber: 4 }] }]);
     assert.match(validateSelection({ ...selection(), screen: availableScreen, ticket: availableScreen.tickets[0] }), /票档不可购买.*售罄/);
+});
+
+test("Bilibili allows scheduling not-started screens and tickets while rejecting immediate purchase", () => {
+    const [screen] = biliScreens([{
+        clickable: false,
+        saleFlag: { number: 1, display_name: "未开售" },
+        ticket_list: [{ clickable: false, sale_flag_number: 101, sale_start: "2026-12-23 18:00:00" }],
+    }]);
+    assert.equal(screen.disabled, true);
+    assert.equal(screen.notStarted, true);
+    assert.equal(screen.tickets[0].disabled, true);
+    assert.equal(screen.tickets[0].notStarted, true);
+    assert.match(validateSelection({ ...selection(), screen, ticket: screen.tickets[0] }), /尚未开售.*定时开始/);
+    assert.equal(validateSelection({ ...selection(), screen, ticket: screen.tickets[0], scheduled: true, startAt: "2026-12-23T18:00:00" }), "");
 });
 
 test("delivery and scheduling require complete information", () => {

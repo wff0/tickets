@@ -73,6 +73,7 @@ const biliSaleStatuses = {
     8: "暂时售罄", 9: "无购买资格", 101: "未开始", 102: "已结束", 103: "未完成", 105: "下架", 106: "已取消",
 };
 const biliUnavailableStatuses = new Set([1, 3, 4, 5, 7, 8, 9, 101, 102, 103, 105, 106]);
+const biliNotStartedStatuses = new Set([1, 101]);
 
 function biliAvailability(item) {
     const flag = first(item, ["sale_flag", "saleFlag"], {});
@@ -81,9 +82,10 @@ function biliAvailability(item) {
     const clickable = typeof value === "string" ? value.trim().toLowerCase() : value;
     const disabled = [false, 0, "false", "0"].includes(clickable)
         || (![true, 1, "true", "1"].includes(clickable) && biliUnavailableStatuses.has(flagNumber));
+    const notStarted = disabled && biliNotStartedStatuses.has(flagNumber);
     const status = (typeof flag === "string" ? flag : first(flag, ["display_name", "displayName"]))
         || biliSaleStatuses[flagNumber] || (disabled ? "暂不可购" : "");
-    return { disabled, status, disabledReason: disabled ? status : "" };
+    return { disabled, notStarted, status, disabledReason: disabled ? status : "" };
 }
 
 export function biliScreens(raw = []) {
@@ -148,8 +150,10 @@ export function normalizeDamaiTickets(raw) {
 
 export function validateSelection({ platform, project, screen, ticket, count, buyers, buyer, tel, address, scheduled, startAt }) {
     if (!project || !screen || !ticket) return "请先选择场次和票档";
-    if (screen.disabled) return `该场次不可购买：${screen.disabledReason || "请重新选择场次"}`;
-    if (ticket.disabled) return `该票档不可购买：${ticket.disabledReason || "请重新选择票档"}`;
+    const screenBlocked = screen.disabled && !(platform === "bilibili" && screen.notStarted && scheduled);
+    const ticketBlocked = ticket.disabled && !(platform === "bilibili" && ticket.notStarted && scheduled);
+    if (screenBlocked) return screen.notStarted ? "该场次尚未开售，请勾选定时开始并设置开售时间" : `该场次不可购买：${screen.disabledReason || "请重新选择场次"}`;
+    if (ticketBlocked) return ticket.notStarted ? "该票档尚未开售，请勾选定时开始并设置开售时间" : `该票档不可购买：${ticket.disabledReason || "请重新选择票档"}`;
     if (screen.requiresSeat) return "该场次需要选座，请在官方页面完成购票";
     if (!Number.isInteger(count) || count < 1 || count > Math.min(ticket.limit || 20, 20)) return "购买数量超出票档限购范围";
     if (buyers.length !== count) return "请选择与购买张数一致的观演人";

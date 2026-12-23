@@ -168,15 +168,110 @@ pub async fn bili_addresses(account: Account) -> Result<Value, String> {
         .into())
 }
 
+fn info_by_date_data(response: Value) -> Result<Option<Value>, String> {
+    if code(&response) != 0 || response["success"] == false {
+        return Err(message(&response));
+    }
+    if response["data"].is_null() {
+        return Ok(None);
+    }
+    if !response["data"].is_object() {
+        return Err("接口未返回有效数据".into());
+    }
+    Ok(Some(response["data"].clone()))
+}
+
+fn beijing_date(value: &Value) -> Option<String> {
+    let raw = integer(value)?;
+    if raw <= 0 {
+        return None;
+    }
+    let seconds = if raw < 100_000_000_000 {
+        raw
+    } else {
+        raw / 1000
+    };
+    let days = (seconds + 8 * 3600).div_euclid(86_400) + 719_468;
+    let era = days.div_euclid(146_097);
+    let doe = days.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
+fn contains_date(text: &str, date: &str) -> bool {
+    let text = text.trim();
+    text.match_indices(date).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + date.len()..].chars().next();
+        !before.is_some_and(|c| c.is_ascii_digit()) && !after.is_some_and(|c| c.is_ascii_digit())
+    })
+}
+
+fn screen_matches_date(screen: &Value, date: &str) -> bool {
+    let date = date.trim();
+    if date.is_empty() {
+        return true;
+    }
+    if contains_date(
+        &string(first(screen, &["start_time_str", "startTimeStr"])),
+        date,
+    ) {
+        return true;
+    }
+    if beijing_date(first(screen, &["start_time", "startTime"])).as_deref() == Some(date) {
+        return true;
+    }
+    ["dateStr", "date_str", "name", "screen_name", "screenName"]
+        .iter()
+        .any(|key| contains_date(&string(&screen[*key]), date))
+}
+
+fn screens_from_project(detail: &Value, date: &str) -> Result<Value, String> {
+    let screens = first(detail, &["screenList", "screen_list"])
+        .as_array()
+        .ok_or_else(|| "接口未返回有效数据".to_string())?;
+    let matched: Vec<Value> = screens
+        .iter()
+        .filter(|screen| screen_matches_date(screen, date))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return Err("未找到所选日期的场次".into());
+    }
+    Ok(json!({ "screen_list": matched }))
+}
+
 async fn screens(client: &Client, project_id: i64, date: &str) -> Result<Value, String> {
-    data(
-        http::json(
-            client
-                .get(format!("{SHOW}/api/ticket/project/infoByDate"))
-                .query(&[("id", project_id.to_string()), ("date", date.to_string())]),
-        )
-        .await?,
+    let response = http::json(
+        client
+            .get(format!("{SHOW}/api/ticket/project/infoByDate"))
+            .query(&[("id", project_id.to_string()), ("date", date.to_string())]),
     )
+    .await?;
+    // Some events return empty data from infoByDate while the detail endpoint already includes screens.
+    if let Some(value) = info_by_date_data(response)? {
+        if first(&value, &["screenList", "screen_list"])
+            .as_array()
+            .is_some_and(|s| !s.is_empty())
+        {
+            return Ok(value);
+        }
+        return match project(client, project_id).await {
+            Ok(detail) => match screens_from_project(&detail, date) {
+                Ok(filtered) => Ok(filtered),
+                Err(_) => Ok(value),
+            },
+            Err(_) => Ok(value),
+        };
+    }
+    let detail = project(client, project_id).await?;
+    screens_from_project(&detail, date)
 }
 
 #[tauri::command]
@@ -272,6 +367,17 @@ fn ticket_price(screen: &Value, ticket: &Value) -> i64 {
         + number(first(screen, &["expressFee", "express_fee"])).max(0)
 }
 
+fn sale_status(item: &Value) -> i64 {
+    let flag = first(item, &["sale_flag", "saleFlag"]);
+    let nested = first(flag, &["number", "sale_flag_number", "saleFlagNumber"]);
+    let status = if nested.is_null() {
+        first(item, &["sale_flag_number", "saleFlagNumber"])
+    } else {
+        nested
+    };
+    number(status)
+}
+
 fn unavailable(item: &Value) -> bool {
     let clickable = first(item, &["clickable", "canClick"]);
     let text = string(clickable).trim().to_ascii_lowercase();
@@ -281,17 +387,14 @@ fn unavailable(item: &Value) -> bool {
     if *clickable == false || matches!(text.as_str(), "0" | "false") {
         return true;
     }
-    let flag = first(item, &["sale_flag", "saleFlag"]);
-    let nested = first(flag, &["number", "sale_flag_number", "saleFlagNumber"]);
-    let status = if nested.is_null() {
-        first(item, &["sale_flag_number", "saleFlagNumber"])
-    } else {
-        nested
-    };
     matches!(
-        number(status),
+        sale_status(item),
         1 | 3 | 4 | 5 | 7 | 8 | 9 | 101 | 102 | 103 | 105 | 106
     )
+}
+
+fn not_started(item: &Value) -> bool {
+    unavailable(item) && matches!(sale_status(item), 1 | 101)
 }
 
 fn is_terminal(errno: i64) -> bool {
@@ -444,22 +547,46 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
         "{MALL}/neul-next/ticket-renovation/detail.html?id={}",
         config.project_id
     );
-    context.report("running", "正在复核可售状态、票档价格与限购信息", 0, None);
-    let detail = if config.date.is_empty() {
-        project(&client, config.project_id).await?
-    } else {
-        screens(&client, config.project_id, &config.date).await?
-    };
+    let mut ready_detail = None;
+    for check in 1..=context.request.max_attempts {
+        context.report("running", "正在复核可售状态、票档价格与限购信息", check, None);
+        let detail = if config.date.is_empty() {
+            project(&client, config.project_id).await?
+        } else {
+            screens(&client, config.project_id, &config.date).await?
+        };
+        let (screen, ticket) =
+            selected_ticket(&detail, &config).ok_or("所选场次或票档已变化，请重新加载商品")?;
+        if unavailable(screen) || unavailable(ticket) {
+            let waiting = (!unavailable(screen) || not_started(screen))
+                && (!unavailable(ticket) || not_started(ticket));
+            if waiting && check < context.request.max_attempts {
+                context.report("running", "尚未开售，等待接口状态更新后重试", check, None);
+                context.pause(context.request.interval_ms).await;
+                continue;
+            }
+            let label = if unavailable(screen) && !not_started(screen) {
+                "场次"
+            } else if unavailable(ticket) && !not_started(ticket) {
+                "票档"
+            } else if unavailable(screen) {
+                "场次"
+            } else {
+                "票档"
+            };
+            let reason = if waiting {
+                format!("所选{label}仍未开售，请确认开售时间或稍后重试")
+            } else {
+                format!("所选{label}当前不可购买，请重新加载商品确认状态")
+            };
+            return Ok(Outcome::action(reason, page));
+        }
+        ready_detail = Some(detail);
+        break;
+    }
+    let detail = ready_detail.ok_or("所选场次或票档仍未开售，请稍后重试")?;
     let (screen, ticket) =
         selected_ticket(&detail, &config).ok_or("所选场次或票档已变化，请重新加载商品")?;
-    for (item, label) in [(screen, "场次"), (ticket, "票档")] {
-        if unavailable(item) {
-            return Ok(Outcome::action(
-                format!("所选{label}当前不可购买，请重新加载商品确认状态"),
-                page,
-            ));
-        }
-    }
     if ticket_price(screen, ticket) != config.unit_price {
         return Ok(Outcome::action(
             "票价或配送费已变化，请重新加载票档并确认价格",
@@ -817,6 +944,11 @@ mod tests {
         assert!(unavailable(&json!({ "saleFlag": { "number": 105 } })));
         assert!(!unavailable(&json!({ "saleFlagNumber": 6 })));
         assert!(!unavailable(&json!({})));
+        assert!(not_started(&json!({ "clickable": false, "saleFlag": { "number": 1 } })));
+        assert!(not_started(&json!({ "sale_flag_number": 101 })));
+        assert!(!not_started(&json!({ "clickable": true, "saleFlagNumber": 101 })));
+        assert!(!not_started(&json!({ "clickable": false, "saleFlagNumber": 3 })));
+        assert!(!not_started(&json!({ "clickable": false, "saleFlagNumber": 4 })));
     }
 
     #[test]
@@ -824,5 +956,61 @@ mod tests {
         assert!(project_data(json!({ "success": true, "data": { "screenList": [] } })).is_ok());
         assert!(project_data(json!({ "success": false, "code": 0, "data": {} })).is_err());
         assert!(data(json!({ "success": true, "data": {} })).is_err());
+    }
+
+    #[test]
+    fn info_by_date_distinguishes_null_data_from_errors() {
+        assert_eq!(
+            info_by_date_data(json!({"errno": 0, "code": 0, "msg": "", "data": null})),
+            Ok(None)
+        );
+        assert_eq!(
+            info_by_date_data(json!({"errno": 0, "data": {"screen_list": []}})),
+            Ok(Some(json!({"screen_list": []})))
+        );
+        assert!(info_by_date_data(json!({"errno": -101, "data": null})).is_err());
+        assert!(info_by_date_data(json!({"errno": 0, "success": false, "data": null})).is_err());
+        assert_eq!(
+            info_by_date_data(json!({"errno": 0, "data": []})),
+            Err("接口未返回有效数据".into())
+        );
+    }
+
+    #[test]
+    fn project_fallback_filters_screens_by_event_date() {
+        let detail = json!({
+            "screenList": [
+                {
+                    "id": 1045642,
+                    "start_time": 1798250400,
+                    "start_time_str": "2026-12-26",
+                    "name": " 2026-12-26",
+                    "show_date": "2026-12-23"
+                },
+                {
+                    "id": 1045643,
+                    "start_time": 1798336800,
+                    "start_time_str": "2026-12-27",
+                    "name": "2026-12-27",
+                    "show_date": "2026-12-23"
+                },
+                {
+                    "id": 1045644,
+                    "start_time": 1798214400,
+                    "name": "跨零点场次"
+                }
+            ]
+        });
+        let matched = screens_from_project(&detail, "2026-12-26").unwrap();
+        let ids: Vec<i64> = matched["screen_list"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| number(&s["id"]))
+            .collect();
+        assert_eq!(ids, vec![1045642, 1045644]);
+        assert!(screens_from_project(&detail, "2026-12-23").is_err());
+        assert!(screens_from_project(&detail, "2026-12-2").is_err());
+        assert!(screens_from_project(&json!({}), "2026-12-26").is_err());
     }
 }

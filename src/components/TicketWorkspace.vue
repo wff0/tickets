@@ -60,6 +60,11 @@ const screen = computed(() => project.value?.screens.find(item => item.id === sc
 const ticket = computed(() => screen.value?.tickets.find(item => item.id === ticketId.value));
 const maxCount = computed(() => Math.min(ticket.value?.limit || 20, 20));
 const needsDelivery = computed(() => isBili && (project.value?.requiresDelivery || screen.value?.deliveryFee > 0));
+const canSelect = item => !!item && (monitoring.value || !item.disabled || (isBili && item.notStarted));
+const needsSchedule = computed(() => biliPurchase && (screen.value?.notStarted || ticket.value?.notStarted));
+const canSubmitSelection = computed(() => !!screen.value && !!ticket.value
+    && ((!screen.value.disabled && !ticket.value.disabled)
+        || (biliPurchase && form.scheduled && canSelect(screen.value) && canSelect(ticket.value))));
 const id = computed(() => projectId(form.url, props.platform));
 const account = () => ({ cookie: selectedAccount.value?.cookie || "", ...proxyAccount(runtime.settings, form.useProxy) });
 const searchProblem = computed(() => runtime.accountError
@@ -238,7 +243,7 @@ async function loadAddresses(version = generation) {
 }
 
 async function selectScreen(item) {
-    if (locked.value || ticketLoading.value || (!monitoring.value && item.disabled)) return;
+    if (locked.value || ticketLoading.value || !canSelect(item)) return;
     screenId.value = item.id; ticketId.value = "";
     if (isBili || item.tickets.length) return;
     ticketLoading.value = true; error.value = "";
@@ -254,6 +259,7 @@ async function selectScreen(item) {
 async function changeDate() {
     if (!form.date || locked.value) return;
     const version = ++generation;
+    error.value = "";
     screenId.value = ""; ticketId.value = ""; ticketLoading.value = true;
     try {
         const raw = await call("bili_screens", { account: account(), projectId: Number(project.value.id), date: form.date });
@@ -263,7 +269,7 @@ async function changeDate() {
 }
 
 function selectTicket(item) {
-    if (locked.value || ticketLoading.value || !screen.value || (!monitoring.value && (screen.value.disabled || item.disabled))) return;
+    if (locked.value || ticketLoading.value || !screen.value || !canSelect(screen.value) || !canSelect(item)) return;
     ticketId.value = item.id;
     if (form.count > maxCount.value) { form.count = maxCount.value; form.buyers = []; }
     const start = item.saleStart || project.value.saleStart;
@@ -404,9 +410,9 @@ async function start() {
                         <div v-if="!isBili" class="section-rule"></div>
                         <div class="section-heading"><span class="section-icon"><UiIcon name="calendar" /></span><div><h2>选择场次与票档</h2><p v-if="!isBili">选择你想去的那一场</p></div><span class="tiny-label">02</span></div>
                         <div v-if="project.dates.length" class="field"><label class="field-label" :for="`${platform}-date`">活动日期</label><select :id="`${platform}-date`" class="text-input" v-model="form.date" @change="changeDate" :disabled="locked || ticketLoading"><option value="" disabled>选择日期</option><option v-for="date in project.dates" :value="date" :key="date">{{ date }}</option></select></div>
-                        <div class="field-label">场次</div><div class="option-grid"><button v-for="item in project.screens" :key="item.id" class="option-card" :class="{ chosen: screenId === item.id, unavailable: item.disabled }" :aria-pressed="screenId === item.id" :disabled="locked || ticketLoading || (!monitoring && item.disabled)" :title="item.disabledReason" @click="selectScreen(item)"><span>{{ item.name }}</span><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="screenId === item.id" name="check" /></button></div>
+                        <div class="field-label">场次</div><div class="option-grid"><button v-for="item in project.screens" :key="item.id" class="option-card" :class="{ chosen: screenId === item.id, unavailable: item.disabled }" :aria-pressed="screenId === item.id" :disabled="locked || ticketLoading || !canSelect(item)" :title="item.disabledReason" @click="selectScreen(item)"><span>{{ item.name }}</span><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="screenId === item.id" name="check" /></button></div>
                         <p v-if="!project.screens.length" class="field-hint">{{ project.dates.length ? '请选择活动日期以加载场次' : '暂无可选场次，请稍后重新加载' }}</p>
-                        <template v-if="screen"><div class="field-label space-top">票档 <span v-if="ticketLoading" class="muted-text">加载中…</span></div><div class="option-grid ticket-options"><button v-for="item in screen.tickets" :key="item.id" :aria-pressed="ticketId === item.id" class="option-card" :class="{ chosen: ticketId === item.id, unavailable: screen.disabled || item.disabled }" :disabled="locked || ticketLoading || (!monitoring && (screen.disabled || item.disabled))" :title="screen.disabledReason || item.disabledReason" @click="selectTicket(item)"><span>{{ item.name }}</span><strong>¥ {{ money(item.price) }}</strong><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="ticketId === item.id" name="check" /></button></div><p v-if="!ticketLoading && !screen.tickets.length" class="field-hint">暂无票档，可以重新选择场次刷新。</p><p v-if="screen.deliveryFee" class="field-hint">以上价格已包含配送费 ¥{{ money(screen.deliveryFee) }} / 张。</p><p v-if="screen.requiresSeat" class="inline-error">该场次需要选座，请前往官方页面购票。</p></template>
+                        <template v-if="screen"><div class="field-label space-top">票档 <span v-if="ticketLoading" class="muted-text">加载中…</span></div><div class="option-grid ticket-options"><button v-for="item in screen.tickets" :key="item.id" :aria-pressed="ticketId === item.id" class="option-card" :class="{ chosen: ticketId === item.id, unavailable: screen.disabled || item.disabled }" :disabled="locked || ticketLoading || !canSelect(screen) || !canSelect(item)" :title="screen.disabledReason || item.disabledReason" @click="selectTicket(item)"><span>{{ item.name }}</span><strong>¥ {{ money(item.price) }}</strong><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="ticketId === item.id" name="check" /></button></div><p v-if="!ticketLoading && !screen.tickets.length" class="field-hint">暂无票档，可以重新选择场次刷新。</p><p v-if="screen.deliveryFee" class="field-hint">以上价格已包含配送费 ¥{{ money(screen.deliveryFee) }} / 张。</p><p v-if="screen.requiresSeat" class="inline-error">该场次需要选座，请前往官方页面购票。</p></template>
                     </section>
                     <MonitorControls v-if="monitoring" v-show="!isBili || ticket" :platform="platform" :locked="locked" :ready="!!ticket && !ticketLoading" :selection="ticket ? `${screen.name} · ${ticket.name}` : ''" @start="startMonitor" />
                     <section v-else v-show="!isBili || ticket" class="panel purchase-panel"><div class="section-heading"><span class="section-icon"><UiIcon name="user" /></span><div><h2>确认购票信息</h2><p v-if="!isBili">准备好，就出发</p></div><span class="tiny-label">03</span></div>
@@ -421,7 +427,8 @@ async function start() {
                         <div class="three-fields space-top"><div class="field"><label class="field-label" :for="`${platform}-attempts`">最多尝试 / 次</label><input :id="`${platform}-attempts`" class="text-input" type="number" v-model.number="form.maxAttempts" min="1" max="100" :disabled="locked" /></div><div class="field"><label class="field-label" :for="`${platform}-interval`">重试间隔 / ms</label><input :id="`${platform}-interval`" class="text-input" type="number" v-model.number="form.intervalMs" min="300" max="60000" step="100" :disabled="locked" /></div><div class="field"><label class="field-label" :for="`${platform}-offset`">修正时间 / ms</label><input :id="`${platform}-offset`" class="text-input" type="number" v-model.number="form.offsetMs" min="-86400000" max="86400000" :disabled="locked" /></div></div>
                         <p class="field-hint">修正值 = 服务器时间 − 本机时间。任务开始后可切换平台，请保持电脑唤醒。</p>
                         <p class="field-hint">{{ runtime.settings.wechat.enabled ? '已启用微信提醒：订单创建成功后发送待支付通知。新任务使用启动时已保存的通知设置。' : '当前仅在应用内提醒。可在设置中启用微信购票与余票提醒。' }} <router-link to="/settings">通知设置 →</router-link></p>
-                        <div class="purchase-footer"><div><small>预计总额</small><strong><span>¥</span> {{ money((ticket?.price || 0) * form.count) }}</strong></div><button class="button primary" :disabled="locked || orderBlocked || !ticket || screen?.disabled || ticket.disabled || !runtime.ready || ticketLoading" @click="start"><UiIcon :name="starting ? 'refresh' : 'play'" :class="{ spinning: starting }" />{{ starting ? '正在准备…' : running ? '任务进行中' : form.scheduled ? '创建预约任务' : '开始购票' }}</button></div><small class="field-hint">创建订单后请在官方页面及时支付。</small>
+                        <p v-if="needsSchedule && !form.scheduled" class="field-hint">该场次或票档尚未开售，请勾选「定时开始」并确认开售时间后再创建预约任务。</p>
+                        <div class="purchase-footer"><div><small>预计总额</small><strong><span>¥</span> {{ money((ticket?.price || 0) * form.count) }}</strong></div><button class="button primary" :disabled="locked || orderBlocked || !canSubmitSelection || !runtime.ready || ticketLoading" @click="start"><UiIcon :name="starting ? 'refresh' : 'play'" :class="{ spinning: starting }" />{{ starting ? '正在准备…' : running ? '任务进行中' : form.scheduled ? '创建预约任务' : '开始购票' }}</button></div><small class="field-hint">创建订单后请在官方页面及时支付。</small>
                     </section>
                 </template>
             </div>
