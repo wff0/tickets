@@ -391,6 +391,25 @@ pub fn project_url(platform: &str, project_id: &str) -> String {
     }
 }
 
+fn finish_auto_purchase(result: Result<Outcome, String>, project_id: &str) -> Outcome {
+    let fallback_url = project_url("bilibili", project_id);
+    match result {
+        Ok(mut outcome) => {
+            outcome.ticket_found = true;
+            if outcome.order_url.is_none() {
+                outcome.order_url = Some(fallback_url);
+            }
+            outcome
+        }
+        Err(error) => Outcome {
+            status: "failed",
+            message: format!("发现可购票档，但自动下单失败：{error}"),
+            order_url: Some(fallback_url),
+            ticket_found: true,
+        },
+    }
+}
+
 pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
     let config: Config =
         serde_json::from_value(context.request.config.clone()).map_err(|_| "监控配置不完整")?;
@@ -423,36 +442,43 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
             status: "completed",
             message: "监控已结束，未发现可购余票".into(),
             order_url: None,
+            ticket_found: false,
         });
     }
     if let Some(purchase) = &config.purchase {
         context.report("running", "发现可购票档，正在自动创建订单", 0, None);
-        let guard = match SubmissionGuard::reserve(&bilibili_guard_path(&context.app)?) {
-            Ok(guard) => guard,
-            Err(error) => {
-                return Ok(Outcome::action(
-                    format!("发现可购票档，但未自动下单：{error}"),
-                    project_url("bilibili", &config.project_id),
-                ));
-            }
+        let result = match bilibili_guard_path(&context.app)
+            .and_then(|path| SubmissionGuard::reserve(&path))
+        {
+            Ok(guard) => match config.bilibili_purchase_config(purchase) {
+                Ok(purchase_config) => {
+                    let mut order_request = context.request.clone();
+                    order_request.mode = "purchase".into();
+                    order_request.max_attempts = purchase.max_attempts;
+                    order_request.interval_ms = purchase.interval_ms;
+                    order_request.config = purchase_config;
+                    let order_context = TaskContext {
+                        app: context.app.clone(),
+                        manager: context.manager.clone(),
+                        request: order_request,
+                    };
+                    bilibili::run(&order_context, guard).await
+                }
+                Err(error) => Err(error),
+            },
+            Err(error) => Ok(Outcome::action(
+                format!("发现可购票档，但未自动下单：{error}"),
+                project_url("bilibili", &config.project_id),
+            )),
         };
-        let mut order_request = context.request.clone();
-        order_request.mode = "purchase".into();
-        order_request.max_attempts = purchase.max_attempts;
-        order_request.interval_ms = purchase.interval_ms;
-        order_request.config = config.bilibili_purchase_config(purchase)?;
-        let order_context = TaskContext {
-            app: context.app.clone(),
-            manager: context.manager.clone(),
-            request: order_request,
-        };
-        return bilibili::run(&order_context, guard).await;
+        return Ok(finish_auto_purchase(result, &config.project_id));
     }
     let url = project_url(&context.request.platform, &config.project_id);
     Ok(Outcome {
         status: "found",
         message: "发现可购票档，监控已结束，请前往官方页面确认".into(),
         order_url: Some(url),
+        ticket_found: true,
     })
 }
 
@@ -681,5 +707,52 @@ mod tests {
         let mut bad_attempts = config.clone();
         bad_attempts["purchase"]["maxAttempts"] = json!(0);
         assert!(validate(&bad_attempts, "bilibili").unwrap_err().contains("尝试次数"));
+    }
+
+    #[test]
+    fn finish_auto_purchase_marks_ticket_found_and_attaches_fallback_url() {
+        let failed = finish_auto_purchase(Err("已达到尝试次数上限：库存不足".into()), "1008877");
+        assert_eq!(failed.status, "failed");
+        assert!(failed.ticket_found);
+        assert_eq!(
+            failed.message,
+            "发现可购票档，但自动下单失败：已达到尝试次数上限：库存不足"
+        );
+        assert_eq!(
+            failed.order_url.as_deref(),
+            Some("https://show.bilibili.com/platform/detail.html?id=1008877")
+        );
+
+        let action = finish_auto_purchase(
+            Ok(Outcome::action(
+                "请在官方购票页完成人机验证",
+                "https://show.bilibili.com/orderlist".into(),
+            )),
+            "1008877",
+        );
+        assert_eq!(action.status, "needs_action");
+        assert!(action.ticket_found);
+        assert_eq!(
+            action.order_url.as_deref(),
+            Some("https://show.bilibili.com/orderlist")
+        );
+
+        let succeeded = finish_auto_purchase(
+            Ok(Outcome {
+                status: "succeeded",
+                message: "订单已创建".into(),
+                order_url: Some(
+                    "https://show.bilibili.com/platform/orderDetail.html?order_id=999".into(),
+                ),
+                ticket_found: false,
+            }),
+            "1008877",
+        );
+        assert_eq!(succeeded.status, "succeeded");
+        assert!(succeeded.ticket_found);
+        assert_eq!(
+            succeeded.order_url.as_deref(),
+            Some("https://show.bilibili.com/platform/orderDetail.html?order_id=999")
+        );
     }
 }

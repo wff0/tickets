@@ -742,6 +742,7 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
                             Err(error) => format!("{message}。{error}"),
                         },
                         order_url: Some(url),
+                        ticket_found: false,
                     });
                 }
                 Submission::Stop(action) => return action.finish(&mut guard, &page),

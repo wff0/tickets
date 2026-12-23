@@ -372,6 +372,7 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
                             status: "succeeded",
                             message: "订单已创建，请前往大麦完成支付".into(),
                             order_url: Some(ORDERS.into()),
+                            ticket_found: false,
                         })
                     }
                     Err(error) => last_error = error,

@@ -84,6 +84,7 @@ pub struct Outcome {
     pub status: &'static str,
     pub message: String,
     pub order_url: Option<String>,
+    pub ticket_found: bool,
 }
 
 impl Outcome {
@@ -92,6 +93,7 @@ impl Outcome {
             status: "needs_action",
             message: message.into(),
             order_url: Some(order_url),
+            ticket_found: false,
         }
     }
 }
@@ -350,8 +352,13 @@ where
     let auto_purchase = monitoring
         && request.platform == "bilibili"
         && request.config.get("purchase").is_some_and(Value::is_object);
+    let auto_purchase_failed = auto_purchase
+        && outcome.ticket_found
+        && matches!(outcome.status, "failed" | "needs_action");
     let should_notify = if monitoring {
-        outcome.status == "found" || (auto_purchase && outcome.status == "succeeded")
+        outcome.status == "found"
+            || (auto_purchase && outcome.status == "succeeded")
+            || auto_purchase_failed
     } else {
         outcome.status == "succeeded"
     };
@@ -383,7 +390,7 @@ where
                     other => other,
                 };
                 let url = outcome.order_url.clone().unwrap_or_else(|| {
-                    if outcome.status == "found" {
+                    if outcome.status == "found" || auto_purchase_failed {
                         monitor::project_url(
                             &request.platform,
                             &crate::http::string(&request.config["projectId"]),
@@ -394,6 +401,22 @@ where
                 });
                 let message = if outcome.status == "found" {
                     format!("【Tickets 余票提醒】\n{platform}\n{}\n检测到可购票档，请及时到官方页面确认。库存随时变化。\n{url}", request.title)
+                } else if auto_purchase_failed {
+                    let summary = if outcome.status == "needs_action" {
+                        "检测到可购票档，但自动下单需要人工处理，请及时前往官方页面确认。"
+                    } else {
+                        "检测到可购票档，但自动下单失败，请及时前往官方页面手动处理。"
+                    };
+                    let detail = original_message
+                        .strip_prefix("发现可购票档，但自动下单失败：")
+                        .or_else(|| original_message.strip_prefix("发现可购票档，但未自动下单："))
+                        .unwrap_or(&original_message)
+                        .trim();
+                    if detail.is_empty() {
+                        format!("【Tickets 余票/自动下单提醒】\n{platform}\n{}\n{summary}\n{url}", request.title)
+                    } else {
+                        format!("【Tickets 余票/自动下单提醒】\n{platform}\n{}\n{summary}\n原因：{detail}\n{url}", request.title)
+                    }
                 } else {
                     format!("【Tickets 购票提醒】\n{platform}\n{}\n订单已创建，尚未支付，请及时前往官方页面完成支付。\n{url}", request.title)
                 };
@@ -525,6 +548,7 @@ pub fn start_ticket_task(
                             status: "cancelled",
                             message: "余票监控已停止".into(),
                             order_url: None,
+                            ticket_found: false,
                         }
                     } else if context.request.platform == "bilibili"
                         && bilibili_order_pending(context.app.clone()).unwrap_or(true)
@@ -551,6 +575,7 @@ pub fn start_ticket_task(
                             order_url: Some(known_order.unwrap_or_else(|| {
                                 order_list_url(&context.request.platform).into()
                             })),
+                            ticket_found: false,
                         }
                     }
                 }
@@ -558,6 +583,7 @@ pub fn start_ticket_task(
                     status: "failed",
                     message,
                     order_url: None,
+                    ticket_found: false,
                 }),
             };
         let attempt = context
@@ -667,6 +693,7 @@ mod tests {
                 status: "succeeded",
                 message: "订单已创建，请前往支付".into(),
                 order_url: Some(expected_url.clone()),
+                ticket_found: false,
             };
             finish_task(
                 &task,
@@ -743,6 +770,7 @@ mod tests {
                             status: "found",
                             message: "发现可购票档，监控已结束，请前往官方页面确认".into(),
                             order_url: Some(url),
+                            ticket_found: true,
                         },
                         |outcome, notification| {
                             let mut tasks = publishing_manager.tasks.lock().unwrap();
@@ -835,6 +863,7 @@ mod tests {
                     status: "succeeded",
                     message: "订单已创建，请前往支付".into(),
                     order_url: Some(url.into()),
+                    ticket_found: false,
                 },
                 |outcome, status| {
                     states.push((
@@ -878,6 +907,7 @@ mod tests {
                             status,
                             message: "任务结果已确认".into(),
                             order_url: Some(url.into()),
+                            ticket_found: status == "found",
                         },
                         |outcome, notification| {
                             reports += 1;
@@ -922,6 +952,7 @@ mod tests {
                     status,
                     message: "原始结果".into(),
                     order_url: None,
+                    ticket_found: false,
                 },
                 |outcome, notification| {
                     reports += 1;
@@ -1156,6 +1187,7 @@ mod tests {
                 status: "succeeded",
                 message: "订单已创建，请前往会员购完成支付".into(),
                 order_url: Some(order_url.into()),
+                ticket_found: true,
             },
             |outcome, status| states.push((outcome.status, status.map(str::to_string))),
             |_, message| {
@@ -1168,5 +1200,194 @@ mod tests {
         assert!(sent[0].contains("【Tickets 购票提醒】"));
         assert!(sent[0].contains(order_url));
         assert_eq!(states.last().and_then(|(_, s)| s.as_deref()), Some("sent"));
+    }
+
+    #[tokio::test]
+    async fn monitor_auto_purchase_failure_after_finding_stock_sends_wechat_notification() {
+        for (status, message, order_url, expected_summary, expected_reason) in [
+            (
+                "failed",
+                "发现可购票档，但自动下单失败：已达到尝试次数上限：库存不足",
+                Some("https://show.bilibili.com/platform/detail.html?id=1008877".to_string()),
+                "检测到可购票档，但自动下单失败",
+                "原因：已达到尝试次数上限：库存不足",
+            ),
+            (
+                "needs_action",
+                "请在官方购票页完成人机验证，再重新启动任务（100044）",
+                Some("https://show.bilibili.com/orderlist".to_string()),
+                "检测到可购票档，但自动下单需要人工处理",
+                "原因：请在官方购票页完成人机验证，再重新启动任务（100044）",
+            ),
+            (
+                "needs_action",
+                "发现可购票档，但未自动下单：订单结果未确认，请先在会员购官方订单页核对，再手动确认已核对",
+                None,
+                "检测到可购票档，但自动下单需要人工处理",
+                "原因：订单结果未确认，请先在会员购官方订单页核对，再手动确认已核对",
+            ),
+        ] {
+            let mut task = request("bilibili", "monitor-auto-buy-fail");
+            task.mode = "monitor".into();
+            task.title = "测试演出 · 周六场 · 看台票".into();
+            task.config = json!({
+                "projectId": "1008877",
+                "wechat": {"enabled": true, "accountId": "bot-1", "target": "user@im.wechat"},
+                "purchase": {"unitPrice": 10800}
+            });
+            let expected_url = order_url
+                .clone()
+                .unwrap_or_else(|| monitor::project_url("bilibili", "1008877"));
+            let mut sent = Vec::new();
+            let mut states = Vec::new();
+            finish_task(
+                &task,
+                Outcome {
+                    status,
+                    message: message.into(),
+                    order_url,
+                    ticket_found: true,
+                },
+                |outcome, notification| {
+                    states.push((
+                        outcome.status,
+                        outcome.message.clone(),
+                        outcome.order_url.clone(),
+                        notification.map(str::to_string),
+                    ));
+                },
+                |_, text| {
+                    sent.push(text);
+                    async { Ok(()) }
+                },
+            )
+            .await;
+            assert_eq!(sent.len(), 1);
+            assert!(sent[0].contains("【Tickets 余票/自动下单提醒】"));
+            assert!(sent[0].contains("哔哩哔哩会员购"));
+            assert!(sent[0].contains("测试演出 · 周六场 · 看台票"));
+            assert!(sent[0].contains(expected_summary));
+            assert!(sent[0].contains(expected_reason));
+            assert!(sent[0].contains(&expected_url));
+            assert_eq!(states.len(), 2);
+            assert_eq!(states[0].0, status);
+            assert_eq!(states[0].3.as_deref(), Some("pending"));
+            assert_eq!(states[1].0, status);
+            assert_eq!(states[1].3.as_deref(), Some("sent"));
+            assert!(states[1].1.contains("微信通知已发送"));
+        }
+    }
+
+    #[tokio::test]
+    async fn monitor_auto_purchase_polling_failure_before_stock_found_does_not_notify() {
+        let mut task = request("bilibili", "monitor-polling-fail");
+        task.mode = "monitor".into();
+        task.config = json!({
+            "projectId": "1008877",
+            "wechat": {"enabled": true, "accountId": "bot-1", "target": "user@im.wechat"},
+            "purchase": {"unitPrice": 10800}
+        });
+        let mut reports = 0;
+        finish_task(
+            &task,
+            Outcome {
+                status: "failed",
+                message: "连续 5 次查询失败，监控已停止".into(),
+                order_url: None,
+                ticket_found: false,
+            },
+            |outcome, notification| {
+                reports += 1;
+                assert_eq!(outcome.status, "failed");
+                assert!(notification.is_none());
+            },
+            |_, _| async {
+                panic!("尚未发现余票的监控查询失败不应发送微信通知");
+                #[allow(unreachable_code)]
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(reports, 1);
+    }
+
+    #[tokio::test]
+    async fn monitor_auto_purchase_failure_respects_disabled_wechat_and_send_errors() {
+        let mut disabled_task = request("bilibili", "monitor-auto-buy-disabled");
+        disabled_task.mode = "monitor".into();
+        disabled_task.config = json!({
+            "projectId": "1008877",
+            "wechat": {"enabled": false},
+            "purchase": {"unitPrice": 10800}
+        });
+        let mut disabled_states = Vec::new();
+        finish_task(
+            &disabled_task,
+            Outcome {
+                status: "failed",
+                message: "发现可购票档，但自动下单失败：库存不足".into(),
+                order_url: Some("https://show.bilibili.com/platform/detail.html?id=1008877".into()),
+                ticket_found: true,
+            },
+            |outcome, notification| {
+                disabled_states.push((
+                    outcome.status,
+                    outcome.message.clone(),
+                    notification.map(str::to_string),
+                ));
+            },
+            |_, _| async {
+                panic!("未启用提醒的任务不应发送消息");
+                #[allow(unreachable_code)]
+                Ok(())
+            },
+        )
+        .await;
+        assert_eq!(disabled_states.len(), 1);
+        assert_eq!(disabled_states[0].0, "failed");
+        assert_eq!(disabled_states[0].2.as_deref(), Some("disabled"));
+        assert!(disabled_states[0].1.contains("任务启动时未启用提醒"));
+
+        let mut error_task = request("bilibili", "monitor-auto-buy-wechat-err");
+        error_task.mode = "monitor".into();
+        error_task.config = json!({
+            "projectId": "1008877",
+            "wechat": {"enabled": true, "accountId": "bot-1", "target": "user@im.wechat"},
+            "purchase": {"unitPrice": 10800}
+        });
+        let calls = Arc::new(AtomicU64::new(0));
+        let count = calls.clone();
+        let mut error_states = Vec::new();
+        finish_task(
+            &error_task,
+            Outcome {
+                status: "needs_action",
+                message: "请完成人机验证".into(),
+                order_url: Some("https://show.bilibili.com/orderlist".into()),
+                ticket_found: true,
+            },
+            |outcome, notification| {
+                error_states.push((
+                    outcome.status,
+                    outcome.message.clone(),
+                    outcome.order_url.clone(),
+                    notification.map(str::to_string),
+                ));
+            },
+            |_, _| async move {
+                count.fetch_add(1, Ordering::SeqCst);
+                Err("微信发送超时，送达状态未知".into())
+            },
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(error_states.len(), 2);
+        assert_eq!(error_states[1].0, "needs_action");
+        assert_eq!(
+            error_states[1].2.as_deref(),
+            Some("https://show.bilibili.com/orderlist")
+        );
+        assert_eq!(error_states[1].3.as_deref(), Some("failed"));
+        assert!(error_states[1].1.contains("微信发送超时，送达状态未知"));
     }
 }
