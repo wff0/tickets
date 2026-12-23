@@ -188,7 +188,7 @@ export function initializeRuntime() {
     initialization = (async () => {
         const saved = readLocal("tickets.tasks", []);
         for (const task of Array.isArray(saved) ? saved : []) {
-            if (isActive(task)) { task.status = "interrupted"; task.message = "应用已重启，任务没有自动恢复，请重新确认后启动"; }
+            if (isActive(task)) { task.status = "interrupted"; task.revision = -1; task.message = "应用已重启，任务没有自动恢复，请重新确认后启动"; }
             if (task.notificationStatus === "pending") {
                 task.notificationStatus = "unknown";
                 task.message = `${task.message.replace(/；正在发送微信通知$/, "")}；上次微信通知的送达状态未知，请检查微信`;
@@ -213,6 +213,9 @@ export function initializeRuntime() {
                 catch (error) { credentials = { error: errorText(error) }; }
                 await call("provide_ticket_credentials", { requestId: payload.requestId, credentials }).catch(() => {});
             });
+            try {
+                for (const task of await call("resume_monitor_tasks")) { delete runtime.tasks[task.id]; acceptTask(task); }
+            } catch (error) { Message.warning(`自动恢复余票监控失败：${errorText(error)}`); }
             for (const task of await call("list_ticket_tasks")) { delete runtime.tasks[task.id]; acceptTask(task); }
             const { appWindow } = await import("@tauri-apps/api/window");
             const { confirm } = await import("@tauri-apps/api/dialog");

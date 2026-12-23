@@ -64,6 +64,12 @@ impl SubmissionGuard {
         Ok(guard)
     }
 
+    pub fn reserve_auto_purchase(path: &Path) -> Result<Self, String> {
+        let mut guard = Self::open(path)?;
+        guard.confirmed()?;
+        Ok(guard)
+    }
+
     fn ensure_clear(&self) -> Result<(), String> {
         if self
             .file
@@ -200,6 +206,27 @@ mod tests {
         guard.confirmed().unwrap();
         assert!(!SubmissionGuard::pending(&path).unwrap());
         drop(guard);
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn auto_purchase_clears_stale_pending_marker_but_still_blocks_concurrent_lock() {
+        let path = std::env::temp_dir().join(format!(
+            "tickets-bili-auto-guard-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&path);
+        let mut active = SubmissionGuard::reserve(&path).unwrap();
+        active.start(|| ()).unwrap();
+        assert!(SubmissionGuard::reserve_auto_purchase(&path).is_err());
+        drop(active);
+        assert!(SubmissionGuard::pending(&path).unwrap());
+        let mut auto_guard = SubmissionGuard::reserve_auto_purchase(&path).unwrap();
+        assert!(!SubmissionGuard::pending(&path).unwrap());
+        auto_guard.start(|| ()).unwrap();
+        auto_guard.confirmed().unwrap();
+        assert!(!SubmissionGuard::pending(&path).unwrap());
+        drop(auto_guard);
         fs::remove_file(path).unwrap();
     }
 }

@@ -8,16 +8,20 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
 };
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::{oneshot, watch};
+use uuid::Uuid;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskRequest {
     #[serde(default)]
@@ -72,6 +76,8 @@ pub struct TaskManager {
     tasks: Arc<Mutex<HashMap<String, TaskEntry>>>,
     credentials: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     sequence: Arc<AtomicU64>,
+    store_lock: Arc<Mutex<()>>,
+    monitors_resumed: Arc<AtomicBool>,
 }
 
 pub struct TaskContext {
@@ -480,33 +486,114 @@ pub fn acknowledge_bilibili_order(
     SubmissionGuard::acknowledge(&bilibili_guard_path(&app)?, &expected_id)
 }
 
-#[tauri::command]
-pub fn start_ticket_task(
-    app: AppHandle,
-    state: State<'_, TaskManager>,
-    mut request: TaskRequest,
-) -> Result<TaskSnapshot, String> {
-    pin_subscription_proxy(&mut request.config)?;
-    validate(&request)?;
-    let submission_guard = if request.platform == "bilibili" && request.mode != "monitor" {
-        Some(SubmissionGuard::reserve(&bilibili_guard_path(&app)?)?)
-    } else {
-        None
+fn active_monitors_path(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(app
+        .path_resolver()
+        .app_data_dir()
+        .ok_or("无法找到应用数据目录")?
+        .join("monitors")
+        .join("active.json"))
+}
+
+fn load_persisted_monitors(path: &Path) -> Vec<TaskRequest> {
+    let Ok(bytes) = fs::read(path) else {
+        return Vec::new();
     };
-    if request.mode == "monitor" {
-        let config: crate::notifications::WechatConfig = serde_json::from_value(
-            request
-                .config
-                .get("wechat")
-                .cloned()
-                .unwrap_or_else(|| json!({})),
-        )
-        .map_err(|_| "微信通知配置无效")?;
-        app.state::<crate::notifications::WechatManager>()
-            .check(&config)?;
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn write_persisted_monitors(path: &Path, items: &[TaskRequest]) -> Result<(), String> {
+    let parent = path.parent().ok_or("监控任务存储目录不可用")?;
+    fs::create_dir_all(parent).map_err(|_| "无法创建监控任务存储目录")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(parent, fs::Permissions::from_mode(0o700))
+            .map_err(|_| "无法设置监控任务存储目录权限")?;
     }
-    let manager = state.inner().clone();
+    let temp = parent.join(format!(".active-{}.tmp", Uuid::new_v4()));
+    let result = (|| {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp)
+            .map_err(|_| "无法写入监控任务临时文件")?;
+        let payload = serde_json::to_vec(items).map_err(|_| "监控任务序列化失败")?;
+        file.write_all(&payload)
+            .and_then(|()| file.sync_all())
+            .map_err(|_| "监控任务持久化写入失败")?;
+        drop(file);
+        fs::rename(&temp, path).map_err(|_| "监控任务保存失败")?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn save_persisted_monitor(path: &Path, request: &TaskRequest) -> Result<(), String> {
+    if request.mode != "monitor" {
+        return Ok(());
+    }
+    let mut items = load_persisted_monitors(path);
+    items.retain(|item| item.id != request.id);
+    items.push(request.clone());
+    write_persisted_monitors(path, &items)
+}
+
+fn remove_persisted_monitor(path: &Path, id: &str) -> Result<(), String> {
+    if !path.exists() {
+        return Ok(());
+    }
+    let mut items = load_persisted_monitors(path);
+    let before = items.len();
+    items.retain(|item| item.id != id);
+    if items.len() == before {
+        return Ok(());
+    }
+    write_persisted_monitors(path, &items)
+}
+
+impl TaskManager {
+    fn persist_monitor(&self, app: &AppHandle, request: &TaskRequest) {
+        if request.mode != "monitor" {
+            return;
+        }
+        let Ok(path) = active_monitors_path(app) else {
+            return;
+        };
+        if let Ok(_guard) = self.store_lock.lock() {
+            let _ = save_persisted_monitor(&path, request);
+        }
+    }
+
+    fn unpersist_monitor(&self, app: &AppHandle, id: &str) {
+        let Ok(path) = active_monitors_path(app) else {
+            return;
+        };
+        if let Ok(_guard) = self.store_lock.lock() {
+            let _ = remove_persisted_monitor(&path, id);
+        }
+    }
+}
+
+fn spawn_ticket_task(
+    app: AppHandle,
+    manager: TaskManager,
+    request: TaskRequest,
+    submission_guard: Option<SubmissionGuard>,
+    persist: bool,
+) -> Result<TaskSnapshot, String> {
     let (snapshot, receiver) = manager.reserve(&request)?;
+    if persist && request.mode == "monitor" {
+        manager.persist_monitor(&app, &request);
+    }
     tauri::async_runtime::spawn(async move {
         let context = TaskContext {
             app,
@@ -596,6 +683,11 @@ pub fn start_ticket_task(
         if let Ok(mut pending) = context.manager.credentials.lock() {
             pending.retain(|key, _| !key.starts_with(&format!("{}:", context.request.id)));
         };
+        if context.request.mode == "monitor" {
+            context
+                .manager
+                .unpersist_monitor(&context.app, &context.request.id);
+        }
         let app = context.app.clone();
         finish_task(
             &context.request,
@@ -616,6 +708,64 @@ pub fn start_ticket_task(
     Ok(snapshot)
 }
 
+#[tauri::command]
+pub fn start_ticket_task(
+    app: AppHandle,
+    state: State<'_, TaskManager>,
+    mut request: TaskRequest,
+) -> Result<TaskSnapshot, String> {
+    pin_subscription_proxy(&mut request.config)?;
+    validate(&request)?;
+    let submission_guard = if request.platform == "bilibili" && request.mode != "monitor" {
+        Some(SubmissionGuard::reserve(&bilibili_guard_path(&app)?)?)
+    } else {
+        None
+    };
+    if request.mode == "monitor" {
+        let config: crate::notifications::WechatConfig = serde_json::from_value(
+            request
+                .config
+                .get("wechat")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+        )
+        .map_err(|_| "微信通知配置无效")?;
+        app.state::<crate::notifications::WechatManager>()
+            .check(&config)?;
+    }
+    spawn_ticket_task(app, state.inner().clone(), request, submission_guard, true)
+}
+
+#[tauri::command]
+pub fn resume_monitor_tasks(
+    app: AppHandle,
+    state: State<'_, TaskManager>,
+) -> Result<Vec<TaskSnapshot>, String> {
+    if state.monitors_resumed.swap(true, Ordering::SeqCst) {
+        return Ok(Vec::new());
+    }
+    let path = active_monitors_path(&app)?;
+    let valid: Vec<TaskRequest> = {
+        let _guard = state.store_lock.lock().map_err(|_| "任务状态不可用")?;
+        let saved = load_persisted_monitors(&path);
+        let valid: Vec<TaskRequest> = saved
+            .into_iter()
+            .filter(|request| request.mode == "monitor" && validate(request).is_ok())
+            .collect();
+        let _ = write_persisted_monitors(&path, &valid);
+        valid
+    };
+    let mut resumed = Vec::new();
+    for request in valid {
+        let id = request.id.clone();
+        match spawn_ticket_task(app.clone(), state.inner().clone(), request, None, false) {
+            Ok(snapshot) => resumed.push(snapshot),
+            Err(_) => state.unpersist_monitor(&app, &id),
+        }
+    }
+    Ok(resumed)
+}
+
 pub fn order_list_url(platform: &str) -> &'static str {
     if platform == "dm" {
         "https://orders.damai.cn/orderList"
@@ -625,7 +775,12 @@ pub fn order_list_url(platform: &str) -> &'static str {
 }
 
 #[tauri::command]
-pub fn cancel_ticket_task(state: State<'_, TaskManager>, id: String) -> Result<(), String> {
+pub fn cancel_ticket_task(
+    app: AppHandle,
+    state: State<'_, TaskManager>,
+    id: String,
+) -> Result<(), String> {
+    state.unpersist_monitor(&app, &id);
     state.cancel(&id)
 }
 
@@ -1389,5 +1544,42 @@ mod tests {
         );
         assert_eq!(error_states[1].3.as_deref(), Some("failed"));
         assert!(error_states[1].1.contains("微信发送超时，送达状态未知"));
+    }
+
+    #[test]
+    fn active_monitor_store_persists_only_monitors_and_removes_on_stop() {
+        let dir = std::env::temp_dir().join(format!("tickets-monitors-{}", Uuid::new_v4()));
+        let path = dir.join("monitors").join("active.json");
+        let mut purchase = request("bilibili", "purchase-1");
+        purchase.mode = "purchase".into();
+        save_persisted_monitor(&path, &purchase).unwrap();
+        assert!(load_persisted_monitors(&path).is_empty());
+
+        let mut monitor_a = request("bilibili", "monitor-a");
+        monitor_a.mode = "monitor".into();
+        monitor_a.interval_ms = 60_000;
+        monitor_a.max_attempts = 0;
+        monitor_a.config = json!({
+            "projectId": "1008877",
+            "screenId": "1045642",
+            "skuId": "2001189",
+            "account": {"cookie": "SESSDATA=a; bili_jct=b"},
+            "purchase": {"unitPrice": 10800}
+        });
+        let mut monitor_b = monitor_a.clone();
+        monitor_b.id = "monitor-b".into();
+        save_persisted_monitor(&path, &monitor_a).unwrap();
+        save_persisted_monitor(&path, &monitor_b).unwrap();
+        let loaded = load_persisted_monitors(&path);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].id, "monitor-a");
+        assert_eq!(loaded[1].id, "monitor-b");
+
+        remove_persisted_monitor(&path, "monitor-a").unwrap();
+        let remaining = load_persisted_monitors(&path);
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "monitor-b");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

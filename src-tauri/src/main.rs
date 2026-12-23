@@ -31,6 +31,7 @@ fn main() {
             bilibili::bili_screens,
             ticket_platforms::monitor_project,
             tasks::start_ticket_task,
+            tasks::resume_monitor_tasks,
             tasks::bilibili_order_pending,
             tasks::bilibili_order_status,
             tasks::bilibili_pending_order_id,

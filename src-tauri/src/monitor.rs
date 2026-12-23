@@ -3,7 +3,7 @@ use crate::{
     bilibili_guard::SubmissionGuard,
     clock, dm,
     http::{self, first, string, Account},
-    notifications::WechatConfig,
+    notifications::{self, WechatConfig},
     tasks::{bilibili_guard_path, Outcome, TaskContext},
     ticket_platforms::{self, StockState as Availability},
 };
@@ -322,26 +322,30 @@ async fn query(config: &Config, platform: &str, offset_ms: i64) -> Result<Availa
     }
 }
 
-async fn poll<Q, F, R>(
+async fn poll_from<Q, F, R>(
+    start_attempt: u32,
     interval: u64,
     max_attempts: u32,
     mut query: Q,
     mut report: R,
-) -> Result<bool, String>
+) -> Result<(bool, u32), String>
 where
     Q: FnMut() -> F,
     F: Future<Output = Result<Availability, String>>,
     R: FnMut(u32, &str),
 {
-    let mut attempt: u32 = 0;
+    let mut attempt: u32 = start_attempt;
     let mut errors: u32 = 0;
     loop {
+        if max_attempts > 0 && attempt >= max_attempts {
+            return Ok((false, attempt));
+        }
         attempt = attempt.saturating_add(1);
         let result = query().await;
         let message = match result {
             Ok(Availability::Available) => {
                 report(attempt, "发现可购票档，正在处理通知");
-                return Ok(true);
+                return Ok((true, attempt));
             }
             Ok(state) => {
                 errors = 0;
@@ -366,7 +370,7 @@ where
         };
         report(attempt, &message);
         if max_attempts > 0 && attempt >= max_attempts {
-            return Ok(false);
+            return Ok((false, attempt));
         }
         let delay = if errors > 0 {
             interval
@@ -380,6 +384,23 @@ where
     }
 }
 
+#[cfg(test)]
+async fn poll<Q, F, R>(
+    interval: u64,
+    max_attempts: u32,
+    query: Q,
+    report: R,
+) -> Result<bool, String>
+where
+    Q: FnMut() -> F,
+    F: Future<Output = Result<Availability, String>>,
+    R: FnMut(u32, &str),
+{
+    poll_from(0, interval, max_attempts, query, report)
+        .await
+        .map(|(found, _)| found)
+}
+
 pub fn project_url(platform: &str, project_id: &str) -> String {
     match platform {
         "dm" => format!("https://m.damai.cn/damai/detail/item.html?itemId={project_id}"),
@@ -389,6 +410,25 @@ pub fn project_url(platform: &str, project_id: &str) -> String {
         "piaoxingqiu" => format!("https://m.piaoxingqiu.com/content/{project_id}"),
         _ => String::new(),
     }
+}
+
+const AUTO_PURCHASE_FAILURE_NOTICE_COOLDOWN_MS: i64 = 180_000;
+
+fn is_retryable_auto_purchase_error(error: &str) -> bool {
+    ![
+        "任务参数无效",
+        "观演人信息无效",
+        "登录状态失效",
+        "请先填写 Cookie",
+        "代理",
+        "限购",
+        "无法找到应用数据目录",
+        "项目编号无效",
+        "场次编号无效",
+        "票档编号无效",
+    ]
+    .iter()
+    .any(|needle| error.contains(needle))
 }
 
 fn finish_auto_purchase(result: Result<Outcome, String>, project_id: &str) -> Outcome {
@@ -410,10 +450,198 @@ fn finish_auto_purchase(result: Result<Outcome, String>, project_id: &str) -> Ou
     }
 }
 
+async fn reserve_auto_purchase_guard(path: &std::path::Path) -> Result<SubmissionGuard, String> {
+    for attempt in 0..5 {
+        match SubmissionGuard::reserve_auto_purchase(path) {
+            Ok(guard) => return Ok(guard),
+            Err(error) if error.contains("提交在途") && attempt < 4 => {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    SubmissionGuard::reserve_auto_purchase(path)
+}
+
+async fn run_auto_purchase_waves<Q, QF, P, PF, N, NF, R>(
+    interval_ms: u64,
+    max_attempts: u32,
+    end_at: i64,
+    offset_ms: i64,
+    project_id: &str,
+    mut query_fn: Q,
+    mut purchase_fn: P,
+    mut notify_wave_failure: N,
+    mut report: R,
+) -> Result<Outcome, String>
+where
+    Q: FnMut() -> QF,
+    QF: Future<Output = Result<Availability, String>>,
+    P: FnMut(u32) -> PF,
+    PF: Future<Output = Result<Outcome, String>>,
+    N: FnMut(String) -> NF,
+    NF: Future<Output = ()>,
+    R: FnMut(u32, &str),
+{
+    let mut checks: u32 = 0;
+    let mut attempted_wave = false;
+    let mut last_failure_notice_at: Option<i64> = None;
+
+    loop {
+        if max_attempts > 0 && checks >= max_attempts {
+            return Ok(Outcome {
+                status: "completed",
+                message: if attempted_wave {
+                    "监控已结束，未成功创建订单"
+                } else {
+                    "监控已结束，未发现可购余票"
+                }
+                .into(),
+                order_url: None,
+                ticket_found: false,
+            });
+        }
+        let (found, next_checks) = {
+            if end_at > 0 {
+                let delay = clock::delay_ms(end_at, offset_ms, clock::now_ms());
+                if delay == 0 {
+                    (false, checks)
+                } else {
+                    let polling = poll_from(
+                        checks,
+                        interval_ms,
+                        max_attempts,
+                        &mut query_fn,
+                        &mut report,
+                    );
+                    tokio::time::timeout(Duration::from_millis(delay), polling)
+                        .await
+                        .unwrap_or(Ok((false, checks)))?
+                }
+            } else {
+                poll_from(
+                    checks,
+                    interval_ms,
+                    max_attempts,
+                    &mut query_fn,
+                    &mut report,
+                )
+                .await?
+            }
+        };
+        checks = next_checks;
+        if !found {
+            return Ok(Outcome {
+                status: "completed",
+                message: if attempted_wave {
+                    "监控已结束，未成功创建订单"
+                } else {
+                    "监控已结束，未发现可购余票"
+                }
+                .into(),
+                order_url: None,
+                ticket_found: false,
+            });
+        }
+
+        attempted_wave = true;
+        report(checks, "发现可购票档，正在自动创建订单");
+        match purchase_fn(checks).await {
+            Ok(outcome) => return Ok(finish_auto_purchase(Ok(outcome), project_id)),
+            Err(error) => {
+                let remaining_ms = if end_at > 0 {
+                    clock::delay_ms(end_at, offset_ms, clock::now_ms())
+                } else {
+                    interval_ms
+                };
+                let can_continue = is_retryable_auto_purchase_error(&error)
+                    && (max_attempts == 0 || checks < max_attempts)
+                    && (end_at == 0 || remaining_ms > 0);
+                if !can_continue {
+                    return Ok(finish_auto_purchase(Err(error), project_id));
+                }
+                let now = clock::now_ms();
+                let should_send_notice = last_failure_notice_at
+                    .is_none_or(|last| now.saturating_sub(last) >= AUTO_PURCHASE_FAILURE_NOTICE_COOLDOWN_MS);
+                if should_send_notice {
+                    last_failure_notice_at = Some(now);
+                    notify_wave_failure(error.clone()).await;
+                }
+                report(
+                    checks,
+                    &format!("发现可购票档，但本轮自动下单未成功（{error}），继续监控下一波余票"),
+                );
+                let sleep_ms = if end_at > 0 {
+                    interval_ms.min(remaining_ms)
+                } else {
+                    interval_ms
+                };
+                if sleep_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                }
+            }
+        }
+    }
+}
+
 pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
     let config: Config =
         serde_json::from_value(context.request.config.clone()).map_err(|_| "监控配置不完整")?;
-    let polling = poll(
+    if let Some(purchase) = &config.purchase {
+        let project_id = config.project_id.clone();
+        let title = context.request.title.clone();
+        let wechat = config.wechat.clone();
+        let app = context.app.clone();
+        return run_auto_purchase_waves(
+            context.request.interval_ms,
+            context.request.max_attempts,
+            config.end_at,
+            context.request.offset_ms,
+            &project_id,
+            || {
+                query(
+                    &config,
+                    &context.request.platform,
+                    context.request.offset_ms,
+                )
+            },
+            |_| async {
+                let guard_path = bilibili_guard_path(&context.app)?;
+                let guard = reserve_auto_purchase_guard(&guard_path).await?;
+                let purchase_config = config.bilibili_purchase_config(purchase)?;
+                let mut order_request = context.request.clone();
+                order_request.mode = "purchase".into();
+                order_request.max_attempts = purchase.max_attempts;
+                order_request.interval_ms = purchase.interval_ms;
+                order_request.config = purchase_config;
+                let order_context = TaskContext {
+                    app: context.app.clone(),
+                    manager: context.manager.clone(),
+                    request: order_request,
+                };
+                bilibili::run_without_preflight(&order_context, guard).await
+            },
+            |error| {
+                let app = app.clone();
+                let wechat = wechat.clone();
+                let title = title.clone();
+                let url = project_url("bilibili", &project_id);
+                async move {
+                    if !wechat.enabled || wechat.validate().is_err() {
+                        return;
+                    }
+                    let message = format!(
+                        "【Tickets 余票/自动下单提醒】\n哔哩哔哩会员购\n{title}\n检测到可购票档，本轮自动下单未成功，已继续监控下一波余票。\n原因：{error}\n{url}"
+                    );
+                    let _ = notifications::send(&app, &wechat, &message).await;
+                }
+            },
+            |attempt, message| context.report("running", message, attempt, None),
+        )
+        .await;
+    }
+    let polling = poll_from(
+        0,
         context.request.interval_ms,
         context.request.max_attempts,
         || {
@@ -425,14 +653,14 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
         },
         |attempt, message| context.report("running", message, attempt, None),
     );
-    let found = if config.end_at > 0 {
+    let (found, _) = if config.end_at > 0 {
         let delay = clock::delay_ms(config.end_at, context.request.offset_ms, clock::now_ms());
         if delay == 0 {
-            false
+            (false, 0)
         } else {
             tokio::time::timeout(Duration::from_millis(delay), polling)
                 .await
-                .unwrap_or(Ok(false))?
+                .unwrap_or(Ok((false, 0)))?
         }
     } else {
         polling.await?
@@ -444,34 +672,6 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
             order_url: None,
             ticket_found: false,
         });
-    }
-    if let Some(purchase) = &config.purchase {
-        context.report("running", "发现可购票档，正在自动创建订单", 0, None);
-        let result = match bilibili_guard_path(&context.app)
-            .and_then(|path| SubmissionGuard::reserve(&path))
-        {
-            Ok(guard) => match config.bilibili_purchase_config(purchase) {
-                Ok(purchase_config) => {
-                    let mut order_request = context.request.clone();
-                    order_request.mode = "purchase".into();
-                    order_request.max_attempts = purchase.max_attempts;
-                    order_request.interval_ms = purchase.interval_ms;
-                    order_request.config = purchase_config;
-                    let order_context = TaskContext {
-                        app: context.app.clone(),
-                        manager: context.manager.clone(),
-                        request: order_request,
-                    };
-                    bilibili::run(&order_context, guard).await
-                }
-                Err(error) => Err(error),
-            },
-            Err(error) => Ok(Outcome::action(
-                format!("发现可购票档，但未自动下单：{error}"),
-                project_url("bilibili", &config.project_id),
-            )),
-        };
-        return Ok(finish_auto_purchase(result, &config.project_id));
     }
     let url = project_url(&context.request.platform, &config.project_id);
     Ok(Outcome {
@@ -754,5 +954,109 @@ mod tests {
             succeeded.order_url.as_deref(),
             Some("https://show.bilibili.com/platform/orderDetail.html?order_id=999")
         );
+    }
+
+    #[tokio::test]
+    async fn auto_purchase_resumes_polling_after_out_of_stock_and_succeeds_on_next_wave() {
+        let mut queries = vec![
+            Ok(Availability::Unavailable),
+            Ok(Availability::Available),
+            Ok(Availability::Unavailable),
+            Ok(Availability::Available),
+        ]
+        .into_iter();
+        let mut attempts = vec![
+            Err("已达到尝试次数上限：库存不足".into()),
+            Ok(Outcome {
+                status: "succeeded",
+                message: "订单已创建，请前往会员购完成支付".into(),
+                order_url: Some(
+                    "https://show.bilibili.com/platform/orderDetail.html?order_id=888".into(),
+                ),
+                ticket_found: false,
+            }),
+        ]
+        .into_iter();
+        let mut notices = Vec::new();
+        let mut reports = Vec::new();
+        let outcome = run_auto_purchase_waves(
+            0,
+            0,
+            0,
+            0,
+            "1008877",
+            || std::future::ready(queries.next().unwrap()),
+            |_| std::future::ready(attempts.next().unwrap()),
+            |err| {
+                notices.push(err);
+                std::future::ready(())
+            },
+            |check, message| reports.push((check, message.to_string())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, "succeeded");
+        assert!(outcome.ticket_found);
+        assert_eq!(
+            outcome.order_url.as_deref(),
+            Some("https://show.bilibili.com/platform/orderDetail.html?order_id=888")
+        );
+        assert_eq!(notices, vec!["已达到尝试次数上限：库存不足"]);
+        assert!(reports.iter().any(|(check, msg)| *check == 2 && msg.contains("继续监控下一波余票")));
+        assert_eq!(reports.last().unwrap().0, 4);
+    }
+
+    #[tokio::test]
+    async fn auto_purchase_stops_immediately_on_needs_action_without_resuming() {
+        let mut query_calls = 0;
+        let outcome = run_auto_purchase_waves(
+            0,
+            0,
+            0,
+            0,
+            "1008877",
+            || {
+                query_calls += 1;
+                std::future::ready(Ok(Availability::Available))
+            },
+            |_| {
+                std::future::ready(Ok(Outcome::action(
+                    "请在官方购票页完成人机验证",
+                    "https://mall.bilibili.com/neul-next/ticket-renovation/detail.html?id=1008877"
+                        .into(),
+                )))
+            },
+            |_| std::future::ready(()),
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(query_calls, 1);
+        assert_eq!(outcome.status, "needs_action");
+        assert!(outcome.ticket_found);
+    }
+
+    #[tokio::test]
+    async fn auto_purchase_throttles_repeated_wave_failure_notices_and_stops_at_max_attempts() {
+        let mut notices = Vec::new();
+        let outcome = run_auto_purchase_waves(
+            0,
+            3,
+            0,
+            0,
+            "1008877",
+            || std::future::ready(Ok(Availability::Available)),
+            |_| std::future::ready(Err("已达到尝试次数上限：库存不足".into())),
+            |err| {
+                notices.push(err);
+                std::future::ready(())
+            },
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome.status, "failed");
+        assert!(outcome.ticket_found);
+        assert_eq!(notices.len(), 1);
     }
 }

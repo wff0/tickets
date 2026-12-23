@@ -589,7 +589,22 @@ fn terminal_action_url(code: i64, page: &str) -> &str {
     }
 }
 
-pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Outcome, String> {
+pub async fn run(context: &TaskContext, guard: SubmissionGuard) -> Result<Outcome, String> {
+    run_inner(context, guard, false).await
+}
+
+pub async fn run_without_preflight(
+    context: &TaskContext,
+    guard: SubmissionGuard,
+) -> Result<Outcome, String> {
+    run_inner(context, guard, true).await
+}
+
+async fn run_inner(
+    context: &TaskContext,
+    mut guard: SubmissionGuard,
+    skip_preflight: bool,
+) -> Result<Outcome, String> {
     let config: Config =
         serde_json::from_value(context.request.config.clone()).map_err(|_| "任务参数无效")?;
     let client = http::client(&config.account, SHOW)?;
@@ -598,63 +613,65 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
         "{MALL}/neul-next/ticket-renovation/detail.html?id={}",
         config.project_id
     );
-    let mut ready_detail = None;
-    for check in 1..=context.request.max_attempts {
-        context.report("running", "正在复核可售状态、票档价格与限购信息", check, None);
-        let detail = if config.date.is_empty() {
-            project(&client, config.project_id).await?
-        } else {
-            screens(&client, config.project_id, &config.date).await?
-        };
+    if !skip_preflight {
+        let mut ready_detail = None;
+        for check in 1..=context.request.max_attempts {
+            context.report("running", "正在复核可售状态、票档价格与限购信息", check, None);
+            let detail = if config.date.is_empty() {
+                project(&client, config.project_id).await?
+            } else {
+                screens(&client, config.project_id, &config.date).await?
+            };
+            let (screen, ticket) =
+                selected_ticket(&detail, &config).ok_or("所选场次或票档已变化，请重新加载商品")?;
+            if unavailable(screen) || unavailable(ticket) {
+                let waiting = (!unavailable(screen) || not_started(screen))
+                    && (!unavailable(ticket) || not_started(ticket));
+                if waiting && check < context.request.max_attempts {
+                    context.report("running", "尚未开售，等待接口状态更新后重试", check, None);
+                    context.pause(context.request.interval_ms).await;
+                    continue;
+                }
+                let label = if unavailable(screen) && !not_started(screen) {
+                    "场次"
+                } else if unavailable(ticket) && !not_started(ticket) {
+                    "票档"
+                } else if unavailable(screen) {
+                    "场次"
+                } else {
+                    "票档"
+                };
+                let reason = if waiting {
+                    format!("所选{label}仍未开售，请确认开售时间或稍后重试")
+                } else {
+                    format!("所选{label}当前不可购买，请重新加载商品确认状态")
+                };
+                return Ok(Outcome::action(reason, page));
+            }
+            ready_detail = Some(detail);
+            break;
+        }
+        let detail = ready_detail.ok_or("所选场次或票档仍未开售，请稍后重试")?;
         let (screen, ticket) =
             selected_ticket(&detail, &config).ok_or("所选场次或票档已变化，请重新加载商品")?;
-        if unavailable(screen) || unavailable(ticket) {
-            let waiting = (!unavailable(screen) || not_started(screen))
-                && (!unavailable(ticket) || not_started(ticket));
-            if waiting && check < context.request.max_attempts {
-                context.report("running", "尚未开售，等待接口状态更新后重试", check, None);
-                context.pause(context.request.interval_ms).await;
-                continue;
-            }
-            let label = if unavailable(screen) && !not_started(screen) {
-                "场次"
-            } else if unavailable(ticket) && !not_started(ticket) {
-                "票档"
-            } else if unavailable(screen) {
-                "场次"
-            } else {
-                "票档"
-            };
-            let reason = if waiting {
-                format!("所选{label}仍未开售，请确认开售时间或稍后重试")
-            } else {
-                format!("所选{label}当前不可购买，请重新加载商品确认状态")
-            };
-            return Ok(Outcome::action(reason, page));
+        if ticket_price(screen, ticket) != config.unit_price {
+            return Ok(Outcome::action(
+                "票价或配送费已变化，请重新加载票档并确认价格",
+                page,
+            ));
         }
-        ready_detail = Some(detail);
-        break;
-    }
-    let detail = ready_detail.ok_or("所选场次或票档仍未开售，请稍后重试")?;
-    let (screen, ticket) =
-        selected_ticket(&detail, &config).ok_or("所选场次或票档已变化，请重新加载商品")?;
-    if ticket_price(screen, ticket) != config.unit_price {
-        return Ok(Outcome::action(
-            "票价或配送费已变化，请重新加载票档并确认价格",
-            page,
-        ));
-    }
-    let limit = number(&first(ticket, &["static_limit", "staticLimit"])["num"]);
-    if limit > 0 && i64::from(config.count) > limit {
-        return Err(format!("当前票档限购 {limit} 张"));
-    }
-    if first(screen, &["is_seat", "isSeat"]) == true
-        || number(first(screen, &["is_seat", "isSeat"])) == 1
-    {
-        return Ok(Outcome::action(
-            "该场次需要选座，请在官方页面完成购票",
-            page,
-        ));
+        let limit = number(&first(ticket, &["static_limit", "staticLimit"])["num"]);
+        if limit > 0 && i64::from(config.count) > limit {
+            return Err(format!("当前票档限购 {limit} 张"));
+        }
+        if first(screen, &["is_seat", "isSeat"]) == true
+            || number(first(screen, &["is_seat", "isSeat"])) == 1
+        {
+            return Ok(Outcome::action(
+                "该场次需要选座，请在官方页面完成购票",
+                page,
+            ));
+        }
     }
     let csrf = http::cookie_value(&config.account.cookie, "bili_jct");
     let mut prepared = Value::Null;
