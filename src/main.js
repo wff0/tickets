@@ -1,5 +1,6 @@
 import { createApp } from "vue";
 import "@arco-design/web-vue/es/message/style/css.js";
+import "@arco-design/web-vue/es/modal/style/css.js";
 import "@arco-design/web-vue/es/notification/style/css.js";
 import "./styles.css";
 import App from "./App.vue";

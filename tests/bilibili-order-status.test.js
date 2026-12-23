@@ -194,3 +194,8 @@ test("Damai and monitoring views do not subscribe to Bilibili submission status"
         assert.equal(view.calls.length, 0);
     }
 });
+
+test("app entry imports Arco Modal stylesheet so confirmation dialogs render in viewport", () => {
+    const main = readFileSync(new URL("../src/main.js", import.meta.url), "utf8");
+    assert.match(main, /@arco-design\/web-vue\/es\/modal\/style\/css\.js/);
+});
