@@ -1,13 +1,41 @@
 use crate::{
-    bilibili, clock, dm,
+    bilibili,
+    bilibili_guard::SubmissionGuard,
+    clock, dm,
     http::{self, first, string, Account},
     notifications::WechatConfig,
-    tasks::{Outcome, TaskContext},
+    tasks::{bilibili_guard_path, Outcome, TaskContext},
     ticket_platforms::{self, StockState as Availability},
 };
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{future::Future, time::Duration};
+
+fn default_order_attempts() -> u32 {
+    5
+}
+
+fn default_order_interval_ms() -> u64 {
+    1000
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutoPurchase {
+    unit_price: i64,
+    count: u32,
+    buyers: Vec<Value>,
+    buyer: String,
+    tel: String,
+    #[serde(default)]
+    deliver_info: Value,
+    #[serde(default)]
+    requires_delivery: bool,
+    #[serde(default = "default_order_attempts")]
+    max_attempts: u32,
+    #[serde(default = "default_order_interval_ms")]
+    interval_ms: u64,
+}
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,12 +50,42 @@ pub struct Config {
     pub end_at: i64,
     #[serde(default)]
     wechat: WechatConfig,
+    #[serde(default)]
+    purchase: Option<AutoPurchase>,
+}
+
+impl Config {
+    fn bilibili_purchase_config(&self, purchase: &AutoPurchase) -> Result<Value, String> {
+        let project_id = self
+            .project_id
+            .parse::<i64>()
+            .map_err(|_| "项目编号无效")?;
+        let screen_id = self.screen_id.parse::<i64>().map_err(|_| "场次编号无效")?;
+        let sku_id = self.sku_id.parse::<i64>().map_err(|_| "票档编号无效")?;
+        Ok(json!({
+            "account": self.account,
+            "projectId": project_id,
+            "screenId": screen_id,
+            "skuId": sku_id,
+            "count": purchase.count,
+            "unitPrice": purchase.unit_price,
+            "buyers": purchase.buyers,
+            "buyer": purchase.buyer,
+            "tel": purchase.tel,
+            "deliverInfo": purchase.deliver_info,
+            "requiresDelivery": purchase.requires_delivery,
+            "date": self.date,
+        }))
+    }
 }
 
 pub fn validate(value: &Value, platform: &str) -> Result<(), String> {
     let config: Config = serde_json::from_value(value.clone()).map_err(|_| "余票监控配置不完整")?;
     if !matches!(platform, "dm" | "bilibili") && !ticket_platforms::supported(platform) {
         return Err("不支持的监控平台".into());
+    }
+    if config.purchase.is_some() && platform != "bilibili" {
+        return Err("仅 Bilibili 会员购监控支持发现余票后自动创建订单".into());
     }
     for id in [&config.project_id, &config.screen_id, &config.sku_id] {
         let valid = if ticket_platforms::supported(platform) {
@@ -49,7 +107,7 @@ pub fn validate(value: &Value, platform: &str) -> Result<(), String> {
         return Ok(());
     }
     let account: Account =
-        serde_json::from_value(config.account).map_err(|_| "监控账号配置不完整")?;
+        serde_json::from_value(config.account.clone()).map_err(|_| "监控账号配置不完整")?;
     http::client(
         &account,
         if platform == "dm" {
@@ -60,6 +118,15 @@ pub fn validate(value: &Value, platform: &str) -> Result<(), String> {
     )?;
     if platform == "dm" && http::cookie_value(&account.cookie, "_m_h5_tk").is_empty() {
         return Err("大麦 Cookie 缺少 _m_h5_tk，请重新获取".into());
+    }
+    if let Some(purchase) = &config.purchase {
+        if !(1..=100).contains(&purchase.max_attempts) {
+            return Err("下单尝试次数必须在 1–100 之间".into());
+        }
+        if !(300..=60_000).contains(&purchase.interval_ms) {
+            return Err("下单重试间隔必须在 300–60000 毫秒之间".into());
+        }
+        bilibili::validate(&config.bilibili_purchase_config(purchase)?)?;
     }
     Ok(())
 }
@@ -358,6 +425,29 @@ pub async fn run(context: &TaskContext) -> Result<Outcome, String> {
             order_url: None,
         });
     }
+    if let Some(purchase) = &config.purchase {
+        context.report("running", "发现可购票档，正在自动创建订单", 0, None);
+        let guard = match SubmissionGuard::reserve(&bilibili_guard_path(&context.app)?) {
+            Ok(guard) => guard,
+            Err(error) => {
+                return Ok(Outcome::action(
+                    format!("发现可购票档，但未自动下单：{error}"),
+                    project_url("bilibili", &config.project_id),
+                ));
+            }
+        };
+        let mut order_request = context.request.clone();
+        order_request.mode = "purchase".into();
+        order_request.max_attempts = purchase.max_attempts;
+        order_request.interval_ms = purchase.interval_ms;
+        order_request.config = config.bilibili_purchase_config(purchase)?;
+        let order_context = TaskContext {
+            app: context.app.clone(),
+            manager: context.manager.clone(),
+            request: order_request,
+        };
+        return bilibili::run(&order_context, guard).await;
+    }
     let url = project_url(&context.request.platform, &config.project_id);
     Ok(Outcome {
         status: "found",
@@ -557,5 +647,39 @@ mod tests {
         .await;
         assert!(result.is_err());
         assert_eq!(checks, 1);
+    }
+
+    #[test]
+    fn bilibili_auto_purchase_monitor_validates_purchase_fields_and_platform() {
+        let valid_purchase = json!({
+            "unitPrice": 10800,
+            "count": 1,
+            "buyers": [{"id": 1, "name": "张三", "personal_id": "110101199001011234"}],
+            "buyer": "张三",
+            "tel": "13800000000",
+            "deliverInfo": {},
+            "requiresDelivery": false,
+            "maxAttempts": 5,
+            "intervalMs": 1000
+        });
+        let config = json!({
+            "account": {"cookie": "SESSDATA=abc; bili_jct=def"},
+            "projectId": "1008877",
+            "screenId": "1045642",
+            "skuId": "2001189",
+            "date": "2026-12-26",
+            "endAt": 0,
+            "purchase": valid_purchase
+        });
+        assert!(validate(&config, "bilibili").is_ok());
+        assert!(validate(&config, "dm").unwrap_err().contains("仅 Bilibili"));
+
+        let mut missing_cookie = config.clone();
+        missing_cookie["account"]["cookie"] = json!("buvid3=only");
+        assert!(validate(&missing_cookie, "bilibili").unwrap_err().contains("SESSDATA"));
+
+        let mut bad_attempts = config.clone();
+        bad_attempts["purchase"]["maxAttempts"] = json!(0);
+        assert!(validate(&bad_attempts, "bilibili").unwrap_err().contains("尝试次数"));
     }
 }

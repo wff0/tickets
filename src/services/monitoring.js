@@ -38,7 +38,21 @@ export function monitorOptions(form, wechat, now = Date.now()) {
     return { startAt, endAt, intervalMs: form.intervalSeconds * 1000, maxAttempts: form.maxChecks, offsetMs: form.offsetMs, wechat: config };
 }
 
-export function selectedMonitorRequest({ platform, project, screen, ticket, account, date = "", options }, createId = () => crypto.randomUUID()) {
+export function validateAutoPurchase({ project, screen, ticket, count, buyers, buyer, tel, address, maxAttempts = 5, intervalMs = 1000 }) {
+    if (!project || !screen || !ticket) return "请先选择场次和票档";
+    if (screen.requiresSeat) return "该场次需要选座，仅支持余票提醒，无法自动下单";
+    if (!Number.isFinite(Number(ticket.price)) || Number(ticket.price) <= 0) return "票价无效，请重新加载活动";
+    if (!Number.isInteger(count) || count < 1 || count > Math.min(ticket.limit || 20, 20)) return "购买数量超出票档限购范围";
+    if (buyers.length !== count) return "请选择与购买张数一致的观演人";
+    if (new Set(buyers).size !== buyers.length) return "请勿重复选择同一观演人";
+    if (!buyer?.trim() || !/^\+?\d{6,20}$/.test(tel || "")) return "请填写联系人姓名和有效电话";
+    if ((project.requiresDelivery || screen.deliveryFee > 0) && !address) return "该票档需要配送，请选择收货地址";
+    if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) return "下单尝试次数必须在 1–100 之间";
+    if (!Number.isInteger(intervalMs) || intervalMs < 300 || intervalMs > 60000) return "下单重试间隔必须在 300–60000 毫秒之间";
+    return "";
+}
+
+export function selectedMonitorRequest({ platform, project, screen, ticket, account, date = "", options, purchase = null }, createId = () => crypto.randomUUID()) {
     const selectedScreen = project?.screens?.find(item => String(item.id) === String(screen?.id));
     const selectedTicket = selectedScreen?.tickets?.find(item => String(item.id) === String(ticket?.id));
     if (!project?.id || !selectedScreen?.id || !selectedTicket?.id) {
@@ -52,6 +66,7 @@ export function selectedMonitorRequest({ platform, project, screen, ticket, acco
         config: {
             account: { ...account }, projectId: String(project.id), screenId: String(selectedScreen.id),
             skuId: String(selectedTicket.id), date, endAt, wechat,
+            ...(purchase ? { purchase } : {}),
         },
     };
 }

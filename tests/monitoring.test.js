@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { monitorOptions, normalizeWechat, restoreMonitorForm, wechatProblem, selectedMonitorRequest } from "../src/services/monitoring.js";
+import { monitorOptions, normalizeWechat, restoreMonitorForm, wechatProblem, selectedMonitorRequest, validateAutoPurchase } from "../src/services/monitoring.js";
 
 const form = () => ({ intervalSeconds: 60, maxChecks: 0, offsetMs: 0, scheduled: false, hasEnd: false });
 
@@ -100,4 +100,23 @@ test("a missing or stale tier selection cannot start monitoring another session"
         { project: { id: "3", screens: [{ id: screen.id, tickets: [] }] } }]) {
         assert.throws(() => selectedMonitorRequest({ ...selection, ...change }), /选择.*场次.*票档/);
     }
+});
+
+test("auto-purchase monitor validates purchase fields and attaches purchase config only when enabled", () => {
+    const ticket = { id: "2001189", name: "普通票", price: 10800, limit: 4 };
+    const screen = { id: "1045642", name: "2026-12-26", requiresSeat: false, deliveryFee: 0, tickets: [ticket] };
+    const project = { id: "1008877", name: "CP33", requiresDelivery: false, screens: [screen] };
+    const valid = { project, screen, ticket, count: 1, buyers: ["1"], buyer: "张三", tel: "13800000000", maxAttempts: 5, intervalMs: 1000 };
+    assert.equal(validateAutoPurchase(valid), "");
+    assert.match(validateAutoPurchase({ ...valid, screen: { ...screen, requiresSeat: true } }), /选座/);
+    assert.match(validateAutoPurchase({ ...valid, buyers: [] }), /观演人/);
+    assert.match(validateAutoPurchase({ ...valid, tel: "abc" }), /电话/);
+    assert.match(validateAutoPurchase({ ...valid, maxAttempts: 0 }), /尝试次数/);
+    assert.match(validateAutoPurchase({ ...valid, intervalMs: 100 }), /重试间隔/);
+
+    const purchase = { unitPrice: 10800, count: 1, buyers: [{ id: 1 }], buyer: "张三", tel: "13800000000", maxAttempts: 5, intervalMs: 1000 };
+    const withPurchase = selectedMonitorRequest({ platform: "bilibili", project, screen, ticket, account: { cookie: "SESSDATA=a; bili_jct=b" }, date: "2026-12-26", options: monitorOptions(form(), {}), purchase }, () => "auto");
+    assert.deepEqual(withPurchase.config.purchase, purchase);
+    const withoutPurchase = selectedMonitorRequest({ platform: "bilibili", project, screen, ticket, account: { cookie: "SESSDATA=a; bili_jct=b" }, date: "2026-12-26", options: monitorOptions(form(), {}) }, () => "notify");
+    assert.equal(withoutPurchase.config.purchase, undefined);
 });

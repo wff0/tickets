@@ -10,7 +10,7 @@ import { runtime, desktop, readLocal, saveLocal, call, record, currentTask, isAc
 import { damaiCredentials } from "../services/credentials";
 import { cleanAccountDraft, resolveAccount } from "../services/accounts";
 import { proxyAccount, proxyProblem } from "../services/proxies";
-import { normalizeWechat, selectedMonitorRequest } from "../services/monitoring";
+import { normalizeWechat, selectedMonitorRequest, validateAutoPurchase } from "../services/monitoring";
 
 const props = defineProps({ platform: { type: String, required: true }, monitoring: Boolean });
 const emit = defineEmits(["created", "busy"]);
@@ -24,15 +24,16 @@ const openingOrderReview = ref(false);
 const orderBlocked = computed(() => biliPurchase && orderStatus.value !== "clear");
 const draftKey = `tickets.${props.monitoring ? "monitor-draft" : "draft"}.${props.platform}`;
 const saved = cleanAccountDraft(readLocal(draftKey, {}));
+const purchaseDraft = props.monitoring && isBili ? cleanAccountDraft(readLocal(`tickets.draft.${props.platform}`, {})) : {};
 const form = reactive({
     url: "", accountId: "", useProxy: false, count: 1, maxAttempts: 5, intervalMs: 1000,
-    buyer: "", tel: "", scheduled: false, startAt: "", offsetMs: runtime.clock?.offsetMs || 0,
-    ...saved, buyers: [], address: "", date: "",
+    buyer: purchaseDraft.buyer || "", tel: purchaseDraft.tel || "", scheduled: false, startAt: "", offsetMs: runtime.clock?.offsetMs || 0,
+    ...saved, buyers: [], address: "", date: "", autoPurchase: false,
     offsetMs: runtime.clock?.offsetMs ?? saved.offsetMs ?? 0,
 });
 watch(form, value => {
     if (runtime.accountError) return;
-    const { buyers, address, date, mode, ...draft } = value;
+    const { buyers, address, date, mode, autoPurchase, ...draft } = value;
     saveLocal(draftKey, cleanAccountDraft(draft));
 }, { deep: true });
 const project = ref(null);
@@ -165,6 +166,12 @@ function acknowledgeOrder() {
     });
 }
 
+watch(() => form.autoPurchase, enabled => {
+    if (!enabled || !isBili || !monitoring.value || !project.value) return;
+    if (!buyers.value.length && !buyerLoading.value) loadBuyers();
+    if (!addresses.value.length && !addressLoading.value) loadAddresses();
+});
+
 watch(() => runtime.clock, sample => { if (sample && !locked.value) form.offsetMs = sample.offsetMs; });
 
 function fail(value, title = "加载失败") {
@@ -197,8 +204,8 @@ async function loadProject() {
             form.startAt = beijingInput(project.value.saleStart); form.scheduled = true;
         }
         record(props.platform, `已加载 ${project.value.name}`, "success");
-        const pending = monitoring.value ? [] : [loadBuyers(version)];
-        if (isBili && !monitoring.value) pending.push(loadAddresses(version));
+        const pending = !monitoring.value || (isBili && form.autoPurchase) ? [loadBuyers(version)] : [];
+        if (isBili && (!monitoring.value || form.autoPurchase)) pending.push(loadAddresses(version));
         if (project.value.screens.length === 1) pending.push(selectScreen(project.value.screens[0]));
         await Promise.allSettled(pending);
     } catch (value) { if (version === generation) fail(value); }
@@ -290,13 +297,34 @@ async function startMonitor(options) {
         if (problem) { error.value = problem; return; }
     }
     if (loadedAccount !== JSON.stringify(account())) { error.value = "账号或代理设置已变化，请重新加载商品"; return; }
+    let purchase = null;
+    if (isBili && form.autoPurchase) {
+        const address = addresses.value.find(item => String(item.id) === form.address);
+        const problem = validateAutoPurchase({
+            project: project.value, screen: screen.value, ticket: ticket.value,
+            count: form.count, buyers: form.buyers, buyer: form.buyer, tel: form.tel, address,
+            maxAttempts: form.maxAttempts, intervalMs: form.intervalMs,
+        });
+        if (problem) { error.value = problem; Message.warning(problem); return; }
+        purchase = {
+            unitPrice: ticket.value.price,
+            count: form.count,
+            buyers: buyers.value.filter(item => form.buyers.includes(item.key)).map(item => item.raw),
+            buyer: form.buyer.trim(),
+            tel: form.tel.trim(),
+            requiresDelivery: needsDelivery.value,
+            deliverInfo: address ? { name: address.name, tel: address.phone, addr_id: address.id, addr: `${address.prov || ''}${address.city || ''}${address.area || ''}${address.addr || ''}` } : {},
+            maxAttempts: form.maxAttempts,
+            intervalMs: form.intervalMs,
+        };
+    }
     starting.value = true;
     try {
         const created = await startTask(selectedMonitorRequest({
             platform: props.platform, project: project.value, screen: screen.value, ticket: ticket.value,
-            account: account(), date: form.date, options,
+            account: account(), date: form.date, options, purchase,
         }));
-        Message.success("监控已添加，可以继续添加其他活动或票档");
+        Message.success(purchase ? "自动下单监控已添加，发现余票后将自动创建订单" : "监控已添加，可以继续添加其他活动或票档");
         emit("created", created);
     } catch (value) { fail(value, "监控启动失败"); }
     finally { starting.value = false; }
@@ -414,7 +442,21 @@ async function start() {
                         <p v-if="!project.screens.length" class="field-hint">{{ project.dates.length ? '请选择活动日期以加载场次' : '暂无可选场次，请稍后重新加载' }}</p>
                         <template v-if="screen"><div class="field-label space-top">票档 <span v-if="ticketLoading" class="muted-text">加载中…</span></div><div class="option-grid ticket-options"><button v-for="item in screen.tickets" :key="item.id" :aria-pressed="ticketId === item.id" class="option-card" :class="{ chosen: ticketId === item.id, unavailable: screen.disabled || item.disabled }" :disabled="locked || ticketLoading || !canSelect(screen) || !canSelect(item)" :title="screen.disabledReason || item.disabledReason" @click="selectTicket(item)"><span>{{ item.name }}</span><strong>¥ {{ money(item.price) }}</strong><small v-if="item.status">{{ item.status }}</small><UiIcon v-if="ticketId === item.id" name="check" /></button></div><p v-if="!ticketLoading && !screen.tickets.length" class="field-hint">暂无票档，可以重新选择场次刷新。</p><p v-if="screen.deliveryFee" class="field-hint">以上价格已包含配送费 ¥{{ money(screen.deliveryFee) }} / 张。</p><p v-if="screen.requiresSeat" class="inline-error">该场次需要选座，请前往官方页面购票。</p></template>
                     </section>
-                    <MonitorControls v-if="monitoring" v-show="!isBili || ticket" :platform="platform" :locked="locked" :ready="!!ticket && !ticketLoading" :selection="ticket ? `${screen.name} · ${ticket.name}` : ''" @start="startMonitor" />
+                    <MonitorControls v-if="monitoring" v-show="!isBili || ticket" :platform="platform" :locked="locked" :ready="!!ticket && !ticketLoading" :selection="ticket ? `${screen.name} · ${ticket.name}` : ''" :auto-purchase="isBili && form.autoPurchase && !screen?.requiresSeat" @start="startMonitor">
+                        <template v-if="isBili" #extra>
+                            <div class="section-rule"></div>
+                            <label class="check-label"><input type="checkbox" v-model="form.autoPurchase" :disabled="locked || screen?.requiresSeat" />发现余票后自动创建订单</label>
+                            <p v-if="screen?.requiresSeat" class="field-hint">该场次需要选座，仅支持余票提醒。</p>
+                            <template v-else-if="form.autoPurchase">
+                                <div class="purchase-row space-top"><label class="field-label" for="bili-monitor-count">购买张数</label><div class="quantity-control"><button aria-label="减少张数" :disabled="locked || form.count <= 1" @click="form.count--">−</button><input id="bili-monitor-count" type="number" min="1" :max="maxCount" v-model.number="form.count" :disabled="locked" /><button aria-label="增加张数" :disabled="locked || form.count >= maxCount" @click="form.count++">＋</button></div><small class="muted-text">最多 {{ maxCount }} 张</small></div>
+                                <div class="label-row"><span class="field-label">观演人 <span class="muted-text">已选 {{ form.buyers.length }} / {{ form.count }} 位</span></span><button class="text-button" :disabled="buyerLoading || locked" @click="loadBuyers()"><UiIcon name="refresh" :class="{ spinning: buyerLoading }" />{{ buyerLoading ? '加载中' : '刷新' }}</button></div>
+                                <div class="buyer-grid"><label v-for="item in buyers" :key="item.key" class="buyer-card" :class="{ chosen: form.buyers.includes(item.key) }"><input type="checkbox" :value="item.key" v-model="form.buyers" :disabled="locked || (!form.buyers.includes(item.key) && form.buyers.length >= form.count)" /><div><strong>{{ item.name }}</strong><small>{{ item.identity }}</small></div></label></div><p v-if="buyerError" class="inline-error" role="alert">{{ buyerError }}</p>
+                                <div class="two-fields space-top"><div class="field"><label class="field-label" for="bili-monitor-contact">联系人</label><input id="bili-monitor-contact" class="text-input" v-model="form.buyer" :disabled="locked" placeholder="联系人姓名" /></div><div class="field"><label class="field-label" for="bili-monitor-tel">联系电话</label><input id="bili-monitor-tel" class="text-input" v-model="form.tel" :disabled="locked" type="tel" placeholder="接收订单通知的手机号" /></div></div>
+                                <div v-if="needsDelivery" class="field space-top"><div class="label-row"><label class="field-label" for="bili-monitor-address">收货地址</label><button class="text-button" :disabled="addressLoading || locked" @click="loadAddresses()">刷新地址</button></div><select id="bili-monitor-address" v-model="form.address" :disabled="locked || addressLoading" class="text-input"><option value="">请选择收货地址</option><option v-for="address in addresses" :key="address.id" :value="String(address.id)">{{ address.name }} · {{ address.prov }}{{ address.city }}{{ address.area }}{{ address.addr }}</option></select><p v-if="addressError" class="inline-error">{{ addressError }}</p><small v-if="!addresses.length" class="field-hint">请先在会员购添加收货地址，再刷新列表。</small></div>
+                                <div class="two-fields space-top"><div class="field"><label class="field-label" for="bili-monitor-attempts">下单最多尝试 / 次</label><input id="bili-monitor-attempts" class="text-input" type="number" v-model.number="form.maxAttempts" min="1" max="100" :disabled="locked" /></div><div class="field"><label class="field-label" for="bili-monitor-order-interval">下单重试间隔 / ms</label><input id="bili-monitor-order-interval" class="text-input" type="number" v-model.number="form.intervalMs" min="300" max="60000" step="100" :disabled="locked" /></div></div>
+                            </template>
+                        </template>
+                    </MonitorControls>
                     <section v-else v-show="!isBili || ticket" class="panel purchase-panel"><div class="section-heading"><span class="section-icon"><UiIcon name="user" /></span><div><h2>确认购票信息</h2><p v-if="!isBili">准备好，就出发</p></div><span class="tiny-label">03</span></div>
                         <div class="purchase-row"><label class="field-label" :for="`${platform}-count`">购买张数</label><div class="quantity-control"><button aria-label="减少张数" :disabled="locked || form.count <= 1" @click="form.count--">−</button><input :id="`${platform}-count`" type="number" min="1" :max="maxCount" v-model.number="form.count" :disabled="locked" /><button aria-label="增加张数" :disabled="locked || form.count >= maxCount" @click="form.count++">＋</button></div><small class="muted-text">最多 {{ maxCount }} 张</small></div>
                         <div class="label-row"><span class="field-label">观演人 <span class="muted-text">已选 {{ form.buyers.length }} / {{ form.count }} 位</span></span><button class="text-button" :disabled="buyerLoading || locked" @click="loadBuyers()"><UiIcon name="refresh" :class="{ spinning: buyerLoading }" />{{ buyerLoading ? '加载中' : '刷新' }}</button></div>

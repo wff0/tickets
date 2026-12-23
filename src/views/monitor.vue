@@ -36,7 +36,7 @@ function created() { creating.value = false; busy.value = false; filter.value = 
         <div class="segmented-control" aria-label="筛选监控平台"><button v-for="item in filters" :key="item.id" :class="{ selected: filter === item.id }" :aria-pressed="filter === item.id" @click="filter = item.id">{{ item.name }}</button></div>
         <div v-if="visible.length" class="task-grid">
             <article v-for="task in visible" :key="task.id" class="panel task-card">
-                <div class="task-card-title"><span class="pill">{{ platforms[task.platform]?.name }}</span><small>更新于 {{ formatTime(task.updatedAt) }}</small></div>
+                <div class="task-card-title"><span class="pill">{{ platforms[task.platform]?.name }}</span><span v-if="task.autoPurchase" class="pill">自动下单</span><small>更新于 {{ formatTime(task.updatedAt) }}</small></div>
                 <h3>{{ task.title }}</h3>
                 <div class="monitor-details"><span v-if="task.intervalMs">每 {{ task.intervalMs / 1000 }} 秒查询</span><span>{{ task.maxAttempts ? `最多 ${task.maxAttempts} 次` : '不限查询次数' }}</span><span>开始：{{ formatTime(task.startAt) }}</span><span v-if="task.endAt">结束：{{ formatTime(task.endAt) }}</span></div>
                 <TaskStatus :task="task" />

@@ -50,6 +50,8 @@ pub struct TaskSnapshot {
     pub updated_at: i64,
     pub revision: u64,
     pub order_url: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_purchase: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub notification_status: Option<String>,
 }
@@ -270,6 +272,8 @@ impl TaskManager {
             updated_at: clock::now_ms(),
             revision: 0,
             order_url: None,
+            auto_purchase: request.mode == "monitor"
+                && request.config.get("purchase").is_some_and(Value::is_object),
             notification_status: None,
         };
         {
@@ -343,7 +347,15 @@ where
     F: std::future::Future<Output = Result<(), String>>,
 {
     let monitoring = request.mode == "monitor";
-    if outcome.status != if monitoring { "found" } else { "succeeded" } {
+    let auto_purchase = monitoring
+        && request.platform == "bilibili"
+        && request.config.get("purchase").is_some_and(Value::is_object);
+    let should_notify = if monitoring {
+        outcome.status == "found" || (auto_purchase && outcome.status == "succeeded")
+    } else {
+        outcome.status == "succeeded"
+    };
+    if !should_notify {
         publish(&outcome, None);
         return;
     }
@@ -371,7 +383,7 @@ where
                     other => other,
                 };
                 let url = outcome.order_url.clone().unwrap_or_else(|| {
-                    if monitoring {
+                    if outcome.status == "found" {
                         monitor::project_url(
                             &request.platform,
                             &crate::http::string(&request.config["projectId"]),
@@ -380,7 +392,7 @@ where
                         order_list_url(&request.platform).into()
                     }
                 });
-                let message = if monitoring {
+                let message = if outcome.status == "found" {
                     format!("【Tickets 余票提醒】\n{platform}\n{}\n检测到可购票档，请及时到官方页面确认。库存随时变化。\n{url}", request.title)
                 } else {
                     format!("【Tickets 购票提醒】\n{platform}\n{}\n订单已创建，尚未支付，请及时前往官方页面完成支付。\n{url}", request.title)
@@ -498,7 +510,17 @@ pub fn start_ticket_task(
         let outcome =
             match run_cancellable(receiver, run).await {
                 None => {
-                    if context.request.mode == "monitor" {
+                    let auto_purchase = context.request.mode == "monitor"
+                        && context.request.platform == "bilibili"
+                        && context
+                            .request
+                            .config
+                            .get("purchase")
+                            .is_some_and(Value::is_object);
+                    if context.request.mode == "monitor"
+                        && !(auto_purchase
+                            && bilibili_order_pending(context.app.clone()).unwrap_or(true))
+                    {
                         Outcome {
                             status: "cancelled",
                             message: "余票监控已停止".into(),
@@ -1114,5 +1136,37 @@ mod tests {
         task.mode = "purchase".into();
         task.max_attempts = 1;
         assert!(validate(&task).is_err());
+    }
+
+    #[tokio::test]
+    async fn monitor_auto_purchase_success_sends_purchase_wechat_notification() {
+        let mut task = request("bilibili", "monitor-auto-buy");
+        task.mode = "monitor".into();
+        task.config = json!({
+            "projectId": "1008877",
+            "wechat": {"enabled": true, "accountId": "bot-1", "target": "user@im.wechat"},
+            "purchase": {"unitPrice": 10800}
+        });
+        let order_url = "https://show.bilibili.com/platform/orderDetail.html?order_id=999";
+        let mut sent = Vec::new();
+        let mut states = Vec::new();
+        finish_task(
+            &task,
+            Outcome {
+                status: "succeeded",
+                message: "订单已创建，请前往会员购完成支付".into(),
+                order_url: Some(order_url.into()),
+            },
+            |outcome, status| states.push((outcome.status, status.map(str::to_string))),
+            |_, message| {
+                sent.push(message);
+                async { Ok(()) }
+            },
+        )
+        .await;
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("【Tickets 购票提醒】"));
+        assert!(sent[0].contains(order_url));
+        assert_eq!(states.last().and_then(|(_, s)| s.as_deref()), Some("sent"));
     }
 }
