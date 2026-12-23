@@ -27,7 +27,7 @@ function workspace(t, { platform = "bilibili", monitoring = false } = {}) {
         {
             computed, nextTick, reactive, ref, watch, runtime, window: events, desktop: true,
             defineProps: () => ({ platform, monitoring }), defineEmits: () => () => {},
-            platforms: { bilibili: { orders: "https://show.bilibili.com/platform/orderList.html" }, dm: {} },
+            platforms: { bilibili: { orders: "https://mall.bilibili.com/orderlist.html" }, dm: {} },
             openExternal: async url => { calls.push({ command: "openExternal", url }); },
             readLocal: (_, fallback) => fallback, cleanAccountDraft: value => value,
             saveLocal: () => {}, currentTask: () => null, isActive: () => false,
@@ -131,7 +131,7 @@ test("returning from the official order list cannot acknowledge a different subm
     await view.openOrders();
     assert.deepEqual(view.calls.slice(-2), [
         { command: "bilibili_pending_order_id", args: undefined },
-        { command: "openExternal", url: "https://show.bilibili.com/platform/orderList.html" },
+        { command: "openExternal", url: "https://mall.bilibili.com/orderlist.html" },
     ]);
 
     view.setMarker("B");

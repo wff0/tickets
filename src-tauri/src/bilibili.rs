@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 
 const SHOW: &str = "https://show.bilibili.com";
 const MALL: &str = "https://mall.bilibili.com";
-const ORDERS: &str = "https://show.bilibili.com/platform/orderList.html";
+const ORDERS: &str = "https://mall.bilibili.com/orderlist.html";
 
 pub fn code(response: &Value) -> i64 {
     let code = first(response, &["errno", "code"]);
