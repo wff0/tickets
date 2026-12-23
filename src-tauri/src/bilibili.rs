@@ -541,7 +541,7 @@ impl OrderAction {
 #[derive(Debug, PartialEq, Eq)]
 enum Submission {
     Created(String),
-    Rejected,
+    Rejected(String, bool),
     Stop(OrderAction),
 }
 
@@ -567,7 +567,13 @@ fn submission_result(result: Result<Value, String>) -> Submission {
         };
     }
     match code {
-        Some(100009) if !requires_review(&response) => Submission::Rejected,
+        Some(100009) if !requires_review(&response) => Submission::Rejected("库存不足".into(), false),
+        Some(100051) if !requires_review(&response) => {
+            Submission::Rejected(message(&response), true)
+        }
+        Some(3 | 221 | 100041 | 900001 | 900002) if !requires_review(&response) => {
+            Submission::Rejected(message(&response), false)
+        }
         Some(code) if is_terminal(code) => {
             Submission::Stop(OrderAction::Terminal(code, message(&response)))
         }
@@ -652,12 +658,13 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
     }
     let csrf = http::cookie_value(&config.account.cookie, "bili_jct");
     let mut prepared = Value::Null;
+    let mut session_user_agent = String::new();
     let mut last_error = String::new();
     for attempt in 1..=context.request.max_attempts {
         if prepared["token"].as_str().unwrap_or_default().is_empty() {
             context.report("running", "正在准备订单", attempt, None);
-            let user_agent = http::user_agent();
-            let credentials = context.credentials_with_user_agent(&user_agent).await?;
+            session_user_agent = http::user_agent();
+            let credentials = context.credentials_with_user_agent(&session_user_agent).await?;
             let response = http::json_with_user_agent(client.post(format!("{SHOW}/api/ticket/order/prepare"))
                 .query(&[("project_id", config.project_id)])
                 .json(&json!({
@@ -665,7 +672,7 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
                     "count": config.count, "order_type": 1, "buyer_info": config.buyers,
                     "ticket_agent": "", "newRisk": true,
                     "requestSource": "neul-next", "token": credentials["ctoken"], "csrf": csrf,
-                })), &user_agent).await?;
+                })), &session_user_agent).await?;
             if order_code(&response) == Some(0)
                 && response["success"] != false
                 && !requires_review(&response)
@@ -680,15 +687,17 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
             }
         }
         if !prepared.is_null() {
-            let user_agent = http::user_agent();
-            let credentials = context.credentials_with_user_agent(&user_agent).await?;
+            if session_user_agent.is_empty() {
+                session_user_agent = http::user_agent();
+            }
+            let credentials = context.credentials_with_user_agent(&session_user_agent).await?;
             let ptoken = string(&prepared["ptoken"]).replace('=', "");
             let device_id = format!(
                 "{:x}",
                 md5::compute(format!(
                     "{}{}",
                     http::cookie_value(&config.account.cookie, "buvid3"),
-                    user_agent
+                    session_user_agent
                 ))
             );
             context.report("running", "正在提交订单", attempt, None);
@@ -704,7 +713,7 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
                     "again": 1, "newRisk": true, "requestSource": "neul-next", "csrf": csrf,
                     "orderCreateUrl": format!("{SHOW}/api/ticket/order/createV2"),
                 }));
-            let response = guard.start(|| http::json_with_user_agent(request, &user_agent))?;
+            let response = guard.start(|| http::json_with_user_agent(request, &session_user_agent))?;
             match submission_result(response.await) {
                 Submission::Created(order_id) => {
                     let url = order_detail_url(&order_id);
@@ -736,9 +745,12 @@ pub async fn run(context: &TaskContext, mut guard: SubmissionGuard) -> Result<Ou
                     });
                 }
                 Submission::Stop(action) => return action.finish(&mut guard, &page),
-                Submission::Rejected => {
+                Submission::Rejected(reason, reset_prepared) => {
                     guard.confirmed()?;
-                    last_error = "库存不足".into();
+                    if reset_prepared {
+                        prepared = Value::Null;
+                    }
+                    last_error = reason;
                 }
             }
             context.report(
@@ -829,8 +841,28 @@ mod tests {
         }
         assert_eq!(
             submission_result(Ok(json!({"code":100009}))),
-            Submission::Rejected
+            Submission::Rejected("库存不足".into(), false)
         );
+        assert!(matches!(
+            submission_result(Ok(json!({
+                "errno": 900001,
+                "msg": "前方拥堵，请重试.",
+                "data": {"orderId": null, "token": null}
+            }))),
+            Submission::Rejected(_, false)
+        ));
+        assert!(matches!(
+            submission_result(Ok(json!({"errno": 100051, "msg": "token expired"}))),
+            Submission::Rejected(_, true)
+        ));
+        assert!(matches!(
+            submission_result(Ok(json!({"errno": 100041, "msg": "not started"}))),
+            Submission::Rejected(_, false)
+        ));
+        assert!(matches!(
+            submission_result(Ok(json!({"errno": 900001, "data": {"orderId": 1}}))),
+            Submission::Stop(OrderAction::Unknown(_))
+        ));
         assert!(matches!(
             submission_result(Ok(json!({"code":100044}))),
             Submission::Stop(OrderAction::Terminal(100044, _))
