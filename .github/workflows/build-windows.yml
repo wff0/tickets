@@ -33,7 +33,7 @@ jobs:
       - name: Test backend
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
       - name: Build Windows installers
-        run: npm run tauri build -- --locked
+        run: npm run tauri -- build -- --locked
       - name: Upload installers
         uses: actions/upload-artifact@v4
         with:
